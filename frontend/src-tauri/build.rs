@@ -1,3 +1,5 @@
+#[path = "build/capture.rs"]
+mod capture;
 #[path = "build/ffmpeg.rs"]
 mod ffmpeg;
 #[path = "build/onnxruntime.rs"]
@@ -20,6 +22,7 @@ fn main() {
     // Download and bundle FFmpeg binary at build-time to eliminate runtime download delays
     ffmpeg::ensure_ffmpeg_binary();
     onnxruntime::ensure_onnxruntime_runtime();
+    capture::ensure_capture_helper();
 
     tauri_build::build()
 }

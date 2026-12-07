@@ -1,7 +1,12 @@
-//! Screen capture through the bundled ffmpeg: one process per segment (a pause
-//! ends a segment, a resume starts the next), hardware encoding where the
-//! platform offers it, and at the end the segments are joined and muxed with
-//! the meeting's audio into `recording.mp4`.
+//! Screen capture: one capture process per segment (a pause ends a segment, a
+//! resume starts the next), hardware encoding where the platform offers it,
+//! and at the end the segments are joined and muxed with the meeting's audio
+//! into `recording.mp4`.
+//!
+//! On macOS the bundled `tamlil-capture` helper (ScreenCaptureKit, see
+//! `capture/tamlil-capture.swift`) records a display or a single window; the
+//! bundled ffmpeg (avfoundation, displays only) is the fallback, and the only
+//! path on other platforms.
 
 use anyhow::{anyhow, Context, Result};
 use log::{info, warn};
@@ -13,12 +18,97 @@ use std::time::{Duration, Instant};
 
 use super::settings::VideoSettings;
 
-/// A screen that can be recorded.
+/// A screen or window that can be recorded.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VideoSource {
-    /// Capture-device id understood by the platform input (avfoundation index on macOS).
+    /// `display:<id>` / `window:<id>` for the capture helper, or the
+    /// avfoundation device index for ffmpeg.
     pub id: String,
     pub name: String,
+    /// "display" or "window".
+    pub kind: String,
+    /// Owning application, for windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+}
+
+impl VideoSource {
+    fn display(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self { id: id.into(), name: name.into(), kind: "display".into(), app: None }
+    }
+}
+
+/// Listing printed by `tamlil-capture list`.
+#[derive(Debug, Deserialize)]
+struct HelperListing {
+    #[serde(default)]
+    displays: Vec<HelperDisplay>,
+    #[serde(default)]
+    windows: Vec<HelperWindow>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HelperDisplay {
+    id: String,
+    name: String,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+    #[serde(default)]
+    main: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct HelperWindow {
+    id: String,
+    #[serde(default)]
+    app: String,
+    #[serde(default)]
+    title: String,
+}
+
+/// The ScreenCaptureKit helper next to the app binary (macOS), or the path in
+/// `TAMLIL_CAPTURE_HELPER` for development.
+fn capture_helper_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TAMLIL_CAPTURE_HELPER").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join("tamlil-capture");
+    candidate.is_file().then_some(candidate)
+}
+
+fn helper_sources(helper: &Path) -> Result<Vec<VideoSource>> {
+    let output = Command::new(helper).arg("list").stdin(Stdio::null()).output().context("running the capture helper")?;
+    if !output.status.success() {
+        return Err(anyhow!("capture helper {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let listing: HelperListing = serde_json::from_slice(&output.stdout).context("reading the capture helper listing")?;
+    Ok(parse_helper_listing(listing))
+}
+
+fn parse_helper_listing(listing: HelperListing) -> Vec<VideoSource> {
+    let mut sources: Vec<VideoSource> = Vec::new();
+    let several = listing.displays.len() > 1;
+    for d in listing.displays {
+        let mut name = d.name;
+        if several && d.width > 0 && d.height > 0 {
+            name = format!("{} ({}×{})", name, d.width, d.height);
+        }
+        if several && d.main {
+            name.push_str(" · main");
+        }
+        sources.push(VideoSource::display(d.id, name));
+    }
+    for w in listing.windows {
+        let name = if w.title.is_empty() { w.app.clone() } else { w.title };
+        sources.push(VideoSource { id: w.id, name, kind: "window".into(), app: Some(w.app).filter(|a| !a.is_empty()) });
+    }
+    sources
 }
 
 /// Test input (`TAMLIL_VIDEO_TEST_SOURCE=lavfi`): a synthetic picture, so the
@@ -36,10 +126,17 @@ fn ffmpeg_path() -> Result<PathBuf> {
     crate::audio::ffmpeg::find_ffmpeg_path().ok_or_else(|| anyhow!("ffmpeg is not available"))
 }
 
-/// Screens offered by the platform capture device.
+/// Displays and windows that can be recorded.
 pub fn list_sources() -> Result<Vec<VideoSource>> {
     if test_source().is_some() {
-        return Ok(vec![VideoSource { id: "test".to_string(), name: "Test pattern".to_string() }]);
+        return Ok(vec![VideoSource::display("test", "Test pattern")]);
+    }
+    if let Some(helper) = capture_helper_path() {
+        match helper_sources(&helper) {
+            Ok(sources) if !sources.is_empty() => return Ok(sources),
+            Ok(_) => warn!("The capture helper listed nothing; falling back to ffmpeg"),
+            Err(e) => warn!("Capture helper listing failed ({}); falling back to ffmpeg", e),
+        }
     }
     if cfg!(target_os = "macos") {
         let ffmpeg = ffmpeg_path()?;
@@ -79,7 +176,7 @@ fn parse_avfoundation_screens(listing: &str) -> Vec<VideoSource> {
             continue;
         }
         let n: usize = name.trim_start_matches("Capture screen").trim().parse().unwrap_or(sources.len());
-        sources.push(VideoSource { id: id.to_string(), name: format!("Display {}", n + 1) });
+        sources.push(VideoSource::display(id, format!("Display {}", n + 1)));
     }
     sources
 }
@@ -189,9 +286,34 @@ fn encoder_args(settings: &VideoSettings) -> Vec<String> {
     args
 }
 
-/// A running screen recording: segments on disk plus the live ffmpeg process.
+/// Arguments for `tamlil-capture record` (everything but `--source`/`--output`).
+fn helper_args(settings: &VideoSettings) -> Vec<String> {
+    let codec = match settings.codec.as_str() {
+        "h264" => "h264",
+        _ => "hevc",
+    };
+    vec![
+        "--codec".into(), codec.into(),
+        "--scale".into(), scale_factor(settings).unwrap_or(1.0).to_string(),
+        "--fps".into(), settings.fps.clamp(1, 60).to_string(),
+        "--bitrate".into(), bitrate_kbps(settings).to_string(),
+        "--cursor".into(), if settings.capture_cursor { "1".into() } else { "0".into() },
+    ]
+}
+
+/// Which program captures the picture.
+#[derive(Debug, Clone)]
+enum Backend {
+    /// `tamlil-capture` (ScreenCaptureKit): displays and windows.
+    Helper(PathBuf),
+    /// ffmpeg with the platform screen input: displays only.
+    Ffmpeg,
+}
+
+/// A running screen recording: segments on disk plus the live capture process.
 pub struct ScreenRecorder {
     ffmpeg: PathBuf,
+    backend: Backend,
     meeting_folder: PathBuf,
     work_dir: PathBuf,
     source: String,
@@ -205,10 +327,17 @@ pub struct ScreenRecorder {
 impl ScreenRecorder {
     pub fn start(meeting_folder: &Path, source: &str, settings: VideoSettings) -> Result<Self> {
         let ffmpeg = ffmpeg_path()?;
+        let helper_source = source.starts_with("display:") || source.starts_with("window:");
+        let backend = match capture_helper_path() {
+            Some(helper) if helper_source => Backend::Helper(helper),
+            _ if helper_source => return Err(anyhow!("the screen-capture helper is not available")),
+            _ => Backend::Ffmpeg,
+        };
         let work_dir = meeting_folder.join("video");
         std::fs::create_dir_all(&work_dir).context("creating the video folder")?;
         let mut recorder = Self {
             ffmpeg,
+            backend,
             meeting_folder: meeting_folder.to_path_buf(),
             work_dir,
             source: source.to_string(),
@@ -226,16 +355,29 @@ impl ScreenRecorder {
     }
 
     fn start_segment(&mut self) -> Result<()> {
-        let path = self.work_dir.join(format!("segment-{:03}.mp4", self.segments.len() + 1));
-        // No `-nostdin`: the segment is ended with 'q' on stdin so ffmpeg writes the trailer
-        let mut cmd = Command::new(&self.ffmpeg);
-        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-        cmd.args(input_args(&self.source, &self.settings));
-        cmd.args(encoder_args(&self.settings));
-        cmd.arg(&path);
+        let number = self.segments.len() + 1;
+        // Both programs end the segment on 'q' from stdin and then finish the file
+        let (mut cmd, path) = match &self.backend {
+            Backend::Helper(helper) => {
+                let path = self.work_dir.join(format!("segment-{:03}.mov", number));
+                let mut cmd = Command::new(helper);
+                cmd.arg("record").arg("--source").arg(&self.source).arg("--output").arg(&path);
+                cmd.args(helper_args(&self.settings));
+                (cmd, path)
+            }
+            Backend::Ffmpeg => {
+                let path = self.work_dir.join(format!("segment-{:03}.mp4", number));
+                let mut cmd = Command::new(&self.ffmpeg);
+                cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+                cmd.args(input_args(&self.source, &self.settings));
+                cmd.args(encoder_args(&self.settings));
+                cmd.arg(&path);
+                (cmd, path)
+            }
+        };
         cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-        info!("🎥 Starting screen capture segment {} → {}", self.segments.len() + 1, path.display());
-        let mut child = cmd.spawn().context("starting ffmpeg for screen capture")?;
+        info!("🎥 Starting screen capture segment {} of {} → {}", number, self.source, path.display());
+        let mut child = cmd.spawn().context("starting the screen capture")?;
         // An input that cannot be opened (no permission, bad device) fails within a moment
         std::thread::sleep(Duration::from_millis(700));
         if let Ok(Some(status)) = child.try_wait() {
@@ -268,13 +410,13 @@ impl ScreenRecorder {
                 }
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
                 Ok(None) => {
-                    warn!("ffmpeg did not finish the segment in time; killing it");
+                    warn!("the capture did not finish the segment in time; killing it");
                     let _ = child.kill();
                     let _ = child.wait();
                     return;
                 }
                 Err(e) => {
-                    warn!("waiting for ffmpeg failed: {}", e);
+                    warn!("waiting for the capture failed: {}", e);
                     return;
                 }
             }
@@ -382,13 +524,42 @@ mod tests {
 [AVFoundation indev @ 0x1] [0] MacBook Pro Microphone
 ";
         let sources = parse_avfoundation_screens(listing);
-        assert_eq!(
-            sources,
-            vec![
-                VideoSource { id: "1".into(), name: "Display 1".into() },
-                VideoSource { id: "2".into(), name: "Display 2".into() },
-            ]
-        );
+        assert_eq!(sources, vec![VideoSource::display("1", "Display 1"), VideoSource::display("2", "Display 2")]);
+    }
+
+    #[test]
+    fn parses_helper_listing() {
+        let json = r#"{"displays":[{"id":"display:1","name":"Built-in Retina Display","width":2880,"height":1800,"main":true},
+            {"id":"display:2","name":"DELL U2720Q","width":3840,"height":2160,"main":false}],
+            "windows":[{"id":"window:77","app":"zoom.us","title":"Zoom Meeting","width":1200,"height":800},
+            {"id":"window:78","app":"Safari","title":"","width":900,"height":700}]}"#;
+        let listing: HelperListing = serde_json::from_str(json).unwrap();
+        let sources = parse_helper_listing(listing);
+        assert_eq!(sources.len(), 4);
+        assert_eq!(sources[0].id, "display:1");
+        assert_eq!(sources[0].name, "Built-in Retina Display (2880×1800) · main");
+        assert_eq!(sources[0].kind, "display");
+        assert_eq!(sources[1].name, "DELL U2720Q (3840×2160)");
+        assert_eq!(sources[2].kind, "window");
+        assert_eq!(sources[2].name, "Zoom Meeting");
+        assert_eq!(sources[2].app.as_deref(), Some("zoom.us"));
+        assert_eq!(sources[3].name, "Safari", "a window without a title is named after its app");
+
+        // A single display needs no size or "main" marker
+        let one: HelperListing = serde_json::from_str(r#"{"displays":[{"id":"display:1","name":"Built-in Retina Display","width":2880,"height":1800,"main":true}]}"#).unwrap();
+        assert_eq!(parse_helper_listing(one)[0].name, "Built-in Retina Display");
+    }
+
+    #[test]
+    fn helper_args_follow_settings() {
+        let mut s = VideoSettings::default(); // auto codec, half, 10 fps, medium, cursor
+        let args = helper_args(&s);
+        assert_eq!(args, vec!["--codec", "hevc", "--scale", "0.5", "--fps", "10", "--bitrate", "750", "--cursor", "1"]);
+        s.codec = "h264".into();
+        s.scale = "full".into();
+        s.capture_cursor = false;
+        let args = helper_args(&s);
+        assert_eq!(args, vec!["--codec", "h264", "--scale", "1", "--fps", "10", "--bitrate", "3000", "--cursor", "0"]);
     }
 
     #[test]

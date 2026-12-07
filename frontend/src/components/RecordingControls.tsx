@@ -16,6 +16,9 @@ import { LANGUAGES } from '@/constants/languages';
 import { toast } from 'sonner';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import type { VideoSettings } from '@/components/RecordingSettings';
+
+type VideoSource = { id: string; name: string; kind: 'display' | 'window'; app?: string };
+type VideoSupport = { supported: boolean; sources: VideoSource[] };
 import { TranscriptionEngineBadge } from '@/components/TranscriptionEngineBadge';
 
 interface RecordingControlsProps {
@@ -69,7 +72,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
   // Tamlil: start modes (transcribe / audio / video)
   const [videoSupported, setVideoSupported] = useState(false);
-  const [videoSources, setVideoSources] = useState<{ id: string; name: string }[]>([]);
+  const [videoSources, setVideoSources] = useState<VideoSource[]>([]);
+  const [loadingSources, setLoadingSources] = useState(false);
   const [preferredSource, setPreferredSource] = useState<string | null>(null);
   const [videoPickerOpen, setVideoPickerOpen] = useState(false);
   const [videoActive, setVideoActive] = useState(false);
@@ -78,12 +82,12 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     let cancelled = false;
     (async () => {
       try {
-        const support = await invoke<{ supported: boolean; sources: { id: string; name: string }[] }>('video_recording_support');
+        const support = await invoke<VideoSupport>('video_recording_support');
         if (cancelled) return;
         setVideoSupported(support.supported);
         setVideoSources(support.sources);
         const settings = await invoke<VideoSettings>('get_video_settings');
-        if (!cancelled && settings.source && support.sources.some((s) => s.id === settings.source)) {
+        if (!cancelled && settings.source) {
           setPreferredSource(settings.source);
         }
       } catch (error) {
@@ -92,6 +96,21 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     })();
     return () => { cancelled = true; };
   }, []);
+
+  // Windows open and close, so the list is refreshed every time the video button is pressed
+  const refreshVideoSources = useCallback(async (): Promise<VideoSource[]> => {
+    setLoadingSources(true);
+    try {
+      const support = await invoke<VideoSupport>('video_recording_support');
+      setVideoSources(support.sources);
+      return support.sources;
+    } catch (error) {
+      console.error('Failed to list displays and windows:', error);
+      return videoSources;
+    } finally {
+      setLoadingSources(false);
+    }
+  }, [videoSources]);
 
   useEffect(() => {
     if (!isRecording) setVideoActive(false);
@@ -488,21 +507,44 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                         const btnClass = (disabled: boolean) =>
                           `w-10 h-10 flex items-center justify-center ${disabled ? 'bg-gray-400' : 'bg-red-500 hover:bg-red-600'} rounded-full text-white transition-colors relative`;
                         const spinner = <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-white"></div>;
-                        const videoDisabled = startDisabled || !videoSupported;
+                        const videoDisabled = startDisabled || !videoSupported || loadingSources;
                         const videoButton = (
                           <button
-                            onClick={() => {
+                            onClick={async () => {
                               Analytics.trackButtonClick('start_video_recording', 'recording_controls');
-                              if (videoSources.length > 1) {
+                              const sources = await refreshVideoSources();
+                              if (sources.length > 1) {
                                 setVideoPickerOpen(true);
                               } else {
-                                startWithMode('video', videoSources[0]?.id ?? null);
+                                startWithMode('video', sources[0]?.id ?? null);
                               }
                             }}
                             disabled={videoDisabled}
                             className={btnClass(videoDisabled)}
                           >
-                            {busy ? spinner : <Video size={18} />}
+                            {busy || loadingSources ? spinner : <Video size={18} />}
+                          </button>
+                        );
+                        const displays = videoSources.filter((s) => s.kind !== 'window');
+                        const windows = videoSources.filter((s) => s.kind === 'window');
+                        const sourceButton = (source: VideoSource) => (
+                          <button
+                            key={source.id}
+                            onClick={() => {
+                              setVideoPickerOpen(false);
+                              startWithMode('video', source.id);
+                            }}
+                            className={`w-full text-left px-2 py-1.5 text-sm rounded hover:bg-gray-100 ${source.id === preferredSource ? 'font-semibold' : ''}`}
+                            title={source.app ? `${source.app}: ${source.name}` : source.name}
+                          >
+                            {source.kind === 'window' ? (
+                              <span className="flex items-baseline gap-1.5 min-w-0">
+                                {source.app && <span className="text-xs text-gray-500 shrink-0">{source.app}</span>}
+                                <span className="truncate">{source.name}</span>
+                              </span>
+                            ) : (
+                              <span className="block truncate">{source.name}</span>
+                            )}
                           </button>
                         );
                         return (
@@ -549,20 +591,18 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                                   <p>{videoSupported ? 'Record video' : 'Video recording is available on macOS for now'}</p>
                                 </TooltipContent>
                               </Tooltip>
-                              <PopoverContent className="w-56 p-2">
-                                <div className="text-xs text-gray-500 px-2 pb-1">Record which display?</div>
-                                {videoSources.map((source) => (
-                                  <button
-                                    key={source.id}
-                                    onClick={() => {
-                                      setVideoPickerOpen(false);
-                                      startWithMode('video', source.id);
-                                    }}
-                                    className={`w-full text-left px-2 py-1.5 text-sm rounded hover:bg-gray-100 ${source.id === preferredSource ? 'font-semibold' : ''}`}
-                                  >
-                                    {source.name}
-                                  </button>
-                                ))}
+                              <PopoverContent className="w-80 p-2 max-h-80 overflow-y-auto">
+                                <div className="text-xs font-medium text-gray-500 px-2 pb-1">
+                                  {windows.length > 0 ? 'Record which display or window?' : 'Record which display?'}
+                                </div>
+                                {windows.length > 0 && displays.length > 0 && (
+                                  <div className="text-[10px] uppercase tracking-wide text-gray-400 px-2 pt-1">Displays</div>
+                                )}
+                                {displays.map(sourceButton)}
+                                {windows.length > 0 && (
+                                  <div className="text-[10px] uppercase tracking-wide text-gray-400 px-2 pt-2">Windows</div>
+                                )}
+                                {windows.map(sourceButton)}
                               </PopoverContent>
                             </Popover>
                           </>
