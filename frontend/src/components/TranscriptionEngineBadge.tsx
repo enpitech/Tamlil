@@ -9,10 +9,13 @@ import { useConfig } from '@/contexts/ConfigContext';
 import type { RoutedLanguageEvent } from '@/lib/language-routes';
 import { LANGUAGES } from '@/constants/languages';
 
-const QUICK_LANGUAGES = [
+// Hebrew, English and auto-detect first, then every language whisper knows
+const LANGUAGE_OPTIONS = [
   { code: 'he', name: 'Hebrew' },
   { code: 'en', name: 'English' },
   { code: 'auto', name: 'Auto detect' },
+  { code: 'auto-translate', name: 'Auto detect, translate to English' },
+  ...LANGUAGES.filter((l) => !['he', 'en', 'auto', 'auto-translate'].includes(l.code)),
 ];
 
 interface RawModel {
@@ -117,14 +120,14 @@ export function TranscriptionEngineBadge({ isRecording }: { isRecording: boolean
       <select
         aria-label="Transcription language"
         className="cursor-pointer bg-transparent text-xs text-gray-800 focus:outline-none disabled:cursor-not-allowed disabled:text-gray-500"
-        value={QUICK_LANGUAGES.some((l) => l.code === selectedLanguage) ? selectedLanguage : ''}
+        value={LANGUAGE_OPTIONS.some((l) => l.code === selectedLanguage) ? selectedLanguage : ''}
         disabled={isRecording}
         onChange={(e) => setSelectedLanguage(e.target.value)}
       >
-        {!QUICK_LANGUAGES.some((l) => l.code === selectedLanguage) && (
-          <option value="">{LANGUAGES.find((l) => l.code === selectedLanguage)?.name ?? selectedLanguage}</option>
+        {!LANGUAGE_OPTIONS.some((l) => l.code === selectedLanguage) && (
+          <option value="">{selectedLanguage}</option>
         )}
-        {QUICK_LANGUAGES.map((l) => (
+        {LANGUAGE_OPTIONS.map((l) => (
           <option key={l.code} value={l.code}>{l.name}</option>
         ))}
       </select>
