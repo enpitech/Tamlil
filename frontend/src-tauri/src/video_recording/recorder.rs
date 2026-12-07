@@ -404,17 +404,23 @@ fn hide_console(cmd: &mut Command) {
 }
 
 /// Spawn and give the process a moment: an input that cannot be opened or an
-/// encoder that cannot initialise fails right away.
+/// encoder that cannot initialise fails right away. Polls, so a quick failure
+/// costs only as long as it takes.
 fn spawn_and_check(mut cmd: Command, what: &str) -> Result<Child> {
     cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     hide_console(&mut cmd);
     let mut child = cmd.spawn().with_context(|| format!("starting {}", what))?;
-    std::thread::sleep(Duration::from_millis(700));
-    if let Ok(Some(status)) = child.try_wait() {
-        let stderr = child.stderr.take().map(read_all).unwrap_or_default();
-        return Err(anyhow!("{} did not start ({}): {}", what, status, stderr.trim()));
+    let deadline = Instant::now() + Duration::from_millis(700);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let stderr = child.stderr.take().map(read_all).unwrap_or_default();
+            return Err(anyhow!("{} did not start ({}): {}", what, status, stderr.trim()));
+        }
+        if Instant::now() >= deadline {
+            return Ok(child);
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(child)
 }
 
 impl ScreenRecorder {
@@ -463,7 +469,13 @@ impl ScreenRecorder {
                 let path = self.work_dir.join(format!("segment-{:03}.mp4", number));
                 let mut last_error = None;
                 let mut started = None;
+                // An input that cannot be opened fails whatever the encoder; skip its other combinations
+                let mut dead_input: Option<String> = None;
                 for attempt in attempts(&self.source, &self.settings)? {
+                    let input_label = attempt.label.split('/').next().unwrap_or("").to_string();
+                    if dead_input.as_deref() == Some(input_label.as_str()) {
+                        continue;
+                    }
                     let mut cmd = Command::new(&self.ffmpeg);
                     // No `-nostdin`: the segment is ended with 'q' on stdin so ffmpeg writes the trailer
                     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
@@ -481,6 +493,10 @@ impl ScreenRecorder {
                         }
                         Err(e) => {
                             warn!("{}", e);
+                            let text = e.to_string().to_ascii_lowercase();
+                            if !input_label.is_empty() && text.contains(&input_label) {
+                                dead_input = Some(input_label.clone());
+                            }
                             last_error = Some(e);
                         }
                     }
