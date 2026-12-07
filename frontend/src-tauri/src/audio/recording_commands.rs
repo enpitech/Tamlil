@@ -368,6 +368,8 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                 (true, None, None)
             }
         };
+    // The mode picked on the main page (transcribe / audio / video) decides for this recording
+    let auto_save = crate::video_recording::save_audio_override().unwrap_or(auto_save);
 
     #[cfg(not(target_os = "macos"))]
     let microphone_device = resolve_mic_or_default(&app, preferred_mic_name.as_deref());
@@ -408,6 +410,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         .start_recording(microphone_device, system_device, auto_save)
         .await
         .map_err(|error| map_recording_start_error(&app, error))?;
+    crate::video_recording::on_recording_started(&app, manager.get_meeting_folder());
 
     // Take the device event receiver BEFORE storing manager globally.
     // A background task will process device events (hot-swap) without frontend polling.
@@ -578,6 +581,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
             true // Default to saving if preferences can't be loaded
         }
     };
+    let auto_save = crate::video_recording::save_audio_override().unwrap_or(auto_save);
 
     // Always ensure a meeting name is set so incremental saver initializes
     let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
@@ -600,6 +604,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         .start_recording(mic_device, system_device, auto_save)
         .await
         .map_err(|error| map_recording_start_error(&app, error))?;
+    crate::video_recording::on_recording_started(&app, manager.get_meeting_folder());
 
     // Take the device event receiver BEFORE storing manager globally.
     // A background task will process device events (hot-swap) without frontend polling.
@@ -743,6 +748,9 @@ pub async fn stop_recording<R: Runtime>(
             return Err(format!("Failed to stop audio streams: {}", e)); // _stopping_guard clears on return
         }
     }
+
+    // The screen recorder ends with the audio capture so both cover the same span
+    crate::video_recording::on_capture_stopped();
 
     // Step 1.5: Clean up transcript listener to release microphone
     // Unlisten transcript-update event to prevent lingering references
@@ -952,6 +960,8 @@ pub async fn stop_recording<R: Runtime>(
         info!("ℹ️ No recording manager available for cleanup");
         (None, None)
     };
+    // Video (when recorded): join segments, mux with audio.mp4, note it in metadata
+    crate::video_recording::on_recording_finished(&app, meeting_folder.clone()).await;
 
     // Set recording flag to false
     info!("🔍 Setting IS_RECORDING to false");
@@ -1032,6 +1042,7 @@ pub async fn pause_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
     if let Some(manager) = manager_guard.as_ref() {
         manager.pause_recording().map_err(|e| e.to_string())?;
+        crate::video_recording::on_pause();
 
         // Emit pause event to frontend
         app.emit(
@@ -1066,6 +1077,7 @@ pub async fn resume_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), Strin
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
     if let Some(manager) = manager_guard.as_ref() {
         manager.resume_recording().map_err(|e| e.to_string())?;
+        crate::video_recording::on_resume(&app);
 
         // Emit resume event to frontend
         app.emit(

@@ -3,7 +3,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { appDataDir } from '@tauri-apps/api/path';
 import { useCallback, useEffect, useState, useRef } from 'react';
-import { Play, Pause, Square, Mic, AlertCircle, X } from 'lucide-react';
+import { Play, Pause, Square, Mic, Captions, Video, AlertCircle, X } from 'lucide-react';
 import { ProcessRequest, SummaryResponse } from '@/types/summary';
 import { listen } from '@tauri-apps/api/event';
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -14,6 +14,8 @@ import type { TranscriptionErrorPayload } from '@/services/transcriptService';
 import type { RoutedLanguageEvent } from '@/lib/language-routes';
 import { LANGUAGES } from '@/constants/languages';
 import { toast } from 'sonner';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import type { VideoSettings } from '@/components/RecordingSettings';
 import { TranscriptionEngineBadge } from '@/components/TranscriptionEngineBadge';
 
 interface RecordingControlsProps {
@@ -64,6 +66,36 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const [isValidatingModel, setIsValidatingModel] = useState(false);
   const [speechDetected, setSpeechDetected] = useState(false);
   const [deviceError, setDeviceError] = useState<{ title: string, message: string } | null>(null);
+
+  // Tamlil: start modes (transcribe / audio / video)
+  const [videoSupported, setVideoSupported] = useState(false);
+  const [videoSources, setVideoSources] = useState<{ id: string; name: string }[]>([]);
+  const [preferredSource, setPreferredSource] = useState<string | null>(null);
+  const [videoPickerOpen, setVideoPickerOpen] = useState(false);
+  const [videoActive, setVideoActive] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const support = await invoke<{ supported: boolean; sources: { id: string; name: string }[] }>('video_recording_support');
+        if (cancelled) return;
+        setVideoSupported(support.supported);
+        setVideoSources(support.sources);
+        const settings = await invoke<VideoSettings>('get_video_settings');
+        if (!cancelled && settings.source && support.sources.some((s) => s.id === settings.source)) {
+          setPreferredSource(settings.source);
+        }
+      } catch (error) {
+        console.error('Failed to query video recording support:', error);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!isRecording) setVideoActive(false);
+  }, [isRecording]);
 
   const currentTime = 0;
   const duration = 0;
@@ -142,6 +174,16 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       }
     }
   }, [onRecordingStart, isStarting, isValidatingModel, selectedDevices, meetingName, isRecording]);
+
+  const startWithMode = useCallback(async (mode: 'transcribe' | 'audio' | 'video', source: string | null = null) => {
+    try {
+      await invoke('set_next_recording_mode', { mode, source });
+    } catch (error) {
+      toast.error(typeof error === 'string' ? error : error instanceof Error ? error.message : 'Could not start recording');
+      return;
+    }
+    handleStartRecording();
+  }, [handleStartRecording]);
 
   const stopRecordingAction = useCallback(async () => {
     console.log('Executing stop recording...');
@@ -334,6 +376,21 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           setSpeechDetected(true);
         }))) return;
 
+        // Video recording lifecycle
+        if (!(await register('video-recording-started', () => {
+          setVideoActive(true);
+        }))) return;
+
+        if (!(await register<{ message: string }>('video-recording-error', (event) => {
+          setVideoActive(false);
+          toast.error('Video recording', { description: event.payload?.message });
+        }))) return;
+
+        if (!(await register<{ path: string }>('video-recording-finished', () => {
+          setVideoActive(false);
+          toast.success('Video saved');
+        }))) return;
+
         // Language routing: the backend identified the spoken language and (maybe) switched models
         if (!(await register<RoutedLanguageEvent>('transcription-language-routed', (event) => {
           const { language, provider, model, switched } = event.payload;
@@ -377,7 +434,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   return (
     <TooltipProvider>
       <div className="flex flex-col space-y-2">
-        <div className="flex items-center space-x-2 bg-white rounded-full shadow-lg px-4 py-2">
+        <div className="flex flex-nowrap whitespace-nowrap items-center space-x-2 bg-white rounded-full shadow-lg px-4 py-2">
           {isProcessing && !isParentProcessing ? (
             <div className="flex items-center space-x-2">
               <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-gray-900"></div>
@@ -423,29 +480,95 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
               ) : (
                 <>
                   {!isRecording ? (
-                    // Start recording button
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          onClick={() => {
-                            Analytics.trackButtonClick('start_recording', 'recording_controls');
-                            handleStartRecording();
-                          }}
-                          disabled={isStarting || isProcessing || isRecordingDisabled || isValidatingModel || isStartingRecording}
-                          className={`w-12 h-12 flex items-center justify-center ${isStarting || isProcessing || isValidatingModel || isStartingRecording ? 'bg-gray-400' : 'bg-red-500 hover:bg-red-600'
-                            } rounded-full text-white transition-colors relative`}
-                        >
-                          {isValidatingModel || isStartingRecording ? (
-                            <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-white"></div>
-                          ) : (
-                            <Mic size={20} />
-                          )}
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        <p>Start recording</p>
-                      </TooltipContent>
-                    </Tooltip>
+                    // Start buttons: transcribe only / record audio / record video
+                    <>
+                      {(() => {
+                        const startDisabled = isStarting || isProcessing || isRecordingDisabled || isValidatingModel || isStartingRecording;
+                        const busy = isValidatingModel || isStartingRecording;
+                        const btnClass = (disabled: boolean) =>
+                          `w-10 h-10 flex items-center justify-center ${disabled ? 'bg-gray-400' : 'bg-red-500 hover:bg-red-600'} rounded-full text-white transition-colors relative`;
+                        const spinner = <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-white"></div>;
+                        const videoDisabled = startDisabled || !videoSupported;
+                        const videoButton = (
+                          <button
+                            onClick={() => {
+                              Analytics.trackButtonClick('start_video_recording', 'recording_controls');
+                              if (videoSources.length > 1) {
+                                setVideoPickerOpen(true);
+                              } else {
+                                startWithMode('video', videoSources[0]?.id ?? null);
+                              }
+                            }}
+                            disabled={videoDisabled}
+                            className={btnClass(videoDisabled)}
+                          >
+                            {busy ? spinner : <Video size={18} />}
+                          </button>
+                        );
+                        return (
+                          <>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  onClick={() => {
+                                    Analytics.trackButtonClick('start_transcribe', 'recording_controls');
+                                    startWithMode('transcribe');
+                                  }}
+                                  disabled={startDisabled}
+                                  className={btnClass(startDisabled)}
+                                >
+                                  {busy ? spinner : <Captions size={18} />}
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent><p>Transcribe</p></TooltipContent>
+                            </Tooltip>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  onClick={() => {
+                                    Analytics.trackButtonClick('start_recording', 'recording_controls');
+                                    startWithMode('audio');
+                                  }}
+                                  disabled={startDisabled}
+                                  className={btnClass(startDisabled)}
+                                >
+                                  {busy ? spinner : <Mic size={18} />}
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent><p>Record audio</p></TooltipContent>
+                            </Tooltip>
+                            <Popover open={videoPickerOpen} onOpenChange={setVideoPickerOpen}>
+                              <Tooltip>
+                                <PopoverTrigger asChild>
+                                  <TooltipTrigger asChild>
+                                    {/* span keeps the tooltip working when the button is disabled */}
+                                    <span className="inline-flex">{videoButton}</span>
+                                  </TooltipTrigger>
+                                </PopoverTrigger>
+                                <TooltipContent>
+                                  <p>{videoSupported ? 'Record video' : 'Video recording is available on macOS for now'}</p>
+                                </TooltipContent>
+                              </Tooltip>
+                              <PopoverContent className="w-56 p-2">
+                                <div className="text-xs text-gray-500 px-2 pb-1">Record which display?</div>
+                                {videoSources.map((source) => (
+                                  <button
+                                    key={source.id}
+                                    onClick={() => {
+                                      setVideoPickerOpen(false);
+                                      startWithMode('video', source.id);
+                                    }}
+                                    className={`w-full text-left px-2 py-1.5 text-sm rounded hover:bg-gray-100 ${source.id === preferredSource ? 'font-semibold' : ''}`}
+                                  >
+                                    {source.name}
+                                  </button>
+                                ))}
+                              </PopoverContent>
+                            </Popover>
+                          </>
+                        );
+                      })()}
+                    </>
                   ) : (
                     // Recording controls (pause/resume + stop)
                     <>
@@ -504,6 +627,13 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                         </TooltipContent>
                       </Tooltip>
                     </>
+                  )}
+
+                  {isRecording && videoActive && (
+                    <div className="flex items-center space-x-1 text-xs text-red-500 ml-2">
+                      <Video size={14} />
+                      <span>REC</span>
+                    </div>
                   )}
 
                   <div className="flex items-center space-x-1 mx-4">

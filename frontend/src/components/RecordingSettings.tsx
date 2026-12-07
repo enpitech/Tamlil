@@ -16,6 +16,19 @@ export interface RecordingPreferences {
   preferred_system_device: string | null;
 }
 
+export interface VideoSettings {
+  codec: string;
+  scale: string;
+  fps: number;
+  quality: string;
+  capture_cursor: boolean;
+  source: string | null;
+}
+
+const VIDEO_BASE_KBPS: Record<string, number> = { low: 1500, medium: 3000, high: 6000 };
+const VIDEO_AREA_FACTOR: Record<string, number> = { full: 1, half: 0.25, quarter: 0.0625 };
+const SELECT_CLASS = "px-3 py-2 text-sm bg-white border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 disabled:bg-gray-50 disabled:text-gray-500";
+
 interface RecordingSettingsProps {
   onSave?: (preferences: RecordingPreferences) => void;
 }
@@ -33,6 +46,32 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   const [showRecordingNotification, setShowRecordingNotification] = useState(true);
   const { isRecording } = useRecordingState();
   const { setSelectedDevices } = useConfig();
+  const [videoSettings, setVideoSettings] = useState<VideoSettings | null>(null);
+  const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac');
+
+  useEffect(() => {
+    invoke<VideoSettings>('get_video_settings')
+      .then(setVideoSettings)
+      .catch((error) => console.error('Failed to load video settings:', error));
+  }, []);
+
+  const updateVideoSettings = async (patch: Partial<VideoSettings>) => {
+    if (!videoSettings) return;
+    const next = { ...videoSettings, ...patch };
+    setVideoSettings(next);
+    try {
+      setVideoSettings(await invoke<VideoSettings>('set_video_settings', { settings: next }));
+    } catch (error) {
+      console.error('Failed to save video settings:', error);
+      toast.error('Failed to save video settings');
+      setVideoSettings(videoSettings);
+    }
+  };
+
+  const videoKbps = videoSettings
+    ? Math.max(300, (VIDEO_BASE_KBPS[videoSettings.quality] ?? 3000) * (VIDEO_AREA_FACTOR[videoSettings.scale] ?? 1))
+    : 0;
+  const videoMbPerHour = Math.round((videoKbps * 3600 / 8 / 1000) / 10) * 10;
 
   // Load recording preferences on component mount
   useEffect(() => {
@@ -218,6 +257,68 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         <div className="p-4 border rounded-lg bg-yellow-50">
           <div className="text-sm text-yellow-800">
             Audio recording is disabled. Enable "Save Audio Recordings" to automatically save your meeting audio.
+          </div>
+        </div>
+      )}
+
+      {/* Video recording */}
+      {videoSettings && (
+        <div className="space-y-4 border-t pt-6">
+          <div>
+            <h4 className="text-base font-medium text-gray-900">Video recording</h4>
+            <p className="text-sm text-gray-600">
+              Screen recording for meetings started with Record video. Hardware encoding is used where available.
+            </p>
+            {!isMac && (
+              <p className="text-xs text-gray-500 mt-1">Video recording is available on macOS for now.</p>
+            )}
+          </div>
+
+          <div className="p-4 border rounded-lg space-y-3">
+            <label className="flex items-center justify-between gap-4 text-sm">
+              <span className="font-medium">Codec</span>
+              <select className={SELECT_CLASS} value={videoSettings.codec} onChange={(e) => updateVideoSettings({ codec: e.target.value })}>
+                <option value="auto">Auto (recommended)</option>
+                <option value="hevc">HEVC (H.265, smaller files)</option>
+                <option value="h264">H.264 (most compatible)</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-4 text-sm">
+              <span className="font-medium">Picture size</span>
+              <select className={SELECT_CLASS} value={videoSettings.scale} onChange={(e) => updateVideoSettings({ scale: e.target.value })}>
+                <option value="full">Full size (1:1)</option>
+                <option value="half">Half size (1:2)</option>
+                <option value="quarter">Quarter size (1:4)</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-4 text-sm">
+              <span className="font-medium">Frame rate</span>
+              <select className={SELECT_CLASS} value={videoSettings.fps} onChange={(e) => updateVideoSettings({ fps: Number(e.target.value) })}>
+                {[5, 10, 15, 30].map((n) => (
+                  <option key={n} value={n}>{n} fps</option>
+                ))}
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-4 text-sm">
+              <span className="font-medium">Quality</span>
+              <select className={SELECT_CLASS} value={videoSettings.quality} onChange={(e) => updateVideoSettings({ quality: e.target.value })}>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </label>
+            <div className="flex items-center justify-between gap-4 text-sm">
+              <span className="font-medium">Show cursor</span>
+              <Switch
+                checked={videoSettings.capture_cursor}
+                onCheckedChange={(checked) => updateVideoSettings({ capture_cursor: checked })}
+              />
+            </div>
+          </div>
+
+          <div className="text-xs text-gray-600">
+            <div>About {videoMbPerHour} MB per hour of video</div>
+            <div>Video is saved as recording.mp4 in the meeting folder, next to the audio.</div>
           </div>
         </div>
       )}

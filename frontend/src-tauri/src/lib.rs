@@ -56,6 +56,7 @@ pub mod state;
 pub mod summary;
 pub mod tray;
 pub mod utils;
+pub mod video_recording;
 pub mod whisper_engine;
 
 use audio::{list_audio_devices, AudioDevice, trigger_audio_permission};
@@ -792,6 +793,13 @@ pub fn run() {
             summary::summary_engine::commands::builtin_ai_get_recommended_model,
             openrouter::get_openrouter_models,
             audio::recording_preferences::get_recording_preferences,
+            video_recording::video_recording_support,
+            video_recording::get_video_settings,
+            video_recording::set_video_settings,
+            video_recording::set_next_recording_mode,
+            video_recording::is_video_recording,
+            video_recording::meeting_video_file,
+            video_recording::open_meeting_video,
             audio::recording_preferences::set_recording_preferences,
             audio::recording_preferences::get_default_recordings_folder_path,
             audio::recording_preferences::open_recordings_folder,

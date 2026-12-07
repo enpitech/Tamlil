@@ -1,9 +1,11 @@
 "use client";
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { ButtonGroup } from '@/components/ui/button-group';
-import { Copy, FolderOpen, RefreshCw } from 'lucide-react';
+import { Copy, FolderOpen, RefreshCw, Video } from 'lucide-react';
 import Analytics from '@/lib/analytics';
 import { RetranscribeDialog } from './RetranscribeDialog';
 import { useConfig } from '@/contexts/ConfigContext';
@@ -29,6 +31,27 @@ export function TranscriptButtonGroup({
 }: TranscriptButtonGroupProps) {
   const { betaFeatures } = useConfig();
   const [showRetranscribeDialog, setShowRetranscribeDialog] = useState(false);
+
+  // Tamlil: show "Play video" only when the meeting has a recorded video
+  const [hasVideo, setHasVideo] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setHasVideo(false);
+    if (!meetingId) return;
+    invoke<string | null>('meeting_video_file', { meetingId })
+      .then((path) => { if (!cancelled) setHasVideo(!!path); })
+      .catch(() => { /* no video */ });
+    return () => { cancelled = true; };
+  }, [meetingId]);
+
+  const handlePlayVideo = useCallback(async () => {
+    try {
+      await invoke('open_meeting_video', { meetingId });
+    } catch (error) {
+      console.error('Failed to open meeting video:', error);
+      toast.error(typeof error === 'string' ? error : 'Failed to open video');
+    }
+  }, [meetingId]);
 
   const handleRetranscribeComplete = useCallback(async () => {
     // Refetch transcripts to show the updated data
@@ -68,6 +91,22 @@ export function TranscriptButtonGroup({
           <FolderOpen className="@[22rem]:mr-2" size={18} />
           <span className="hidden @[22rem]:inline">Recording</span>
         </Button>
+
+        {hasVideo && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="px-2 @[22rem]:px-4"
+            onClick={() => {
+              Analytics.trackButtonClick('play_meeting_video', 'meeting_details');
+              handlePlayVideo();
+            }}
+            title="Play video"
+          >
+            <Video className="@[22rem]:mr-2" size={18} />
+            <span className="hidden @[22rem]:inline">Play video</span>
+          </Button>
+        )}
 
         {betaFeatures.importAndRetranscribe && meetingId && meetingFolderPath && (
           <Button
