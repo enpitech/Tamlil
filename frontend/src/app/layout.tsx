@@ -1,7 +1,7 @@
 'use client'
 
 import './globals.css'
-import { Source_Sans_3 } from 'next/font/google'
+import localFont from 'next/font/local'
 import Sidebar from '@/components/Sidebar'
 import { SidebarProvider } from '@/components/Sidebar/SidebarProvider'
 import MainContent from '@/components/MainContent'
@@ -26,9 +26,14 @@ import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 
 
-const sourceSans3 = Source_Sans_3({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+// Self-hosted (next/font/local): the build must not depend on Google Fonts being
+// reachable, and the desktop app renders the same offline. Latin glyphs only;
+// Hebrew falls back to the system font as before.
+const sourceSans3 = localFont({
+  src: './fonts/SourceSans3-latin.woff2',
+  weight: '200 900',
+  style: 'normal',
+  display: 'swap',
   variable: '--font-source-sans-3',
 })
 
