@@ -12,6 +12,10 @@
 
 pub mod recorder;
 pub mod settings;
+#[cfg(target_os = "windows")]
+pub mod windows;
+#[cfg(target_os = "linux")]
+pub mod x11;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -168,19 +172,22 @@ async fn meeting_folder<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) -> Res
 pub struct VideoSupport {
     pub supported: bool,
     pub sources: Vec<VideoSource>,
+    /// Why recording is not possible here, when it is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[tauri::command]
 pub async fn video_recording_support() -> VideoSupport {
-    if !recorder::supported() {
-        return VideoSupport { supported: false, sources: Vec::new() };
+    if let Err(reason) = recorder::support_reason() {
+        return VideoSupport { supported: false, sources: Vec::new(), reason: Some(reason) };
     }
     let sources = tokio::task::spawn_blocking(recorder::list_sources)
         .await
         .ok()
         .and_then(|r| r.map_err(|e| warn!("Listing screens failed: {}", e)).ok())
         .unwrap_or_default();
-    VideoSupport { supported: true, sources }
+    VideoSupport { supported: true, sources, reason: None }
 }
 
 #[tauri::command]
@@ -204,9 +211,7 @@ pub async fn set_next_recording_mode<R: Runtime>(app: AppHandle<R>, mode: String
         "transcribe" => SessionMode::Transcribe,
         "audio" => SessionMode::Audio,
         "video" => {
-            if !recorder::supported() {
-                return Err("Video recording is available on macOS for now".to_string());
-            }
+            recorder::support_reason()?;
             let source = match source.filter(|s| !s.is_empty()) {
                 Some(s) => s,
                 None => {

@@ -57,6 +57,20 @@ jobs:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
 
+      # Continuous builds get a numeric pre-release suffix (0.5.0-123) so the
+      # updater sees each push to main as newer than the one before, and a
+      # versioned release (0.5.0) as newer than any of them. WiX and NSIS accept
+      # a numeric pre-release identifier up to 65535.
+      - name: Stamp the run number into the version (continuous builds)
+        if: ${{ inputs.release-id == '' }}
+        shell: bash
+        run: |
+          VERSION=$(grep -o '"version": "[^"]*"' frontend/src-tauri/tauri.conf.json | cut -d'"' -f4)
+          STAMPED="${VERSION%%-*}-${{ github.run_number }}"
+          sed -i.bak "s/\"version\": \"${VERSION}\"/\"version\": \"${STAMPED}\"/" frontend/src-tauri/tauri.conf.json
+          rm -f frontend/src-tauri/tauri.conf.json.bak
+          echo "Continuous build version: ${STAMPED}"
+
       - name: Get version from tauri.conf.json.
         id: get-version
         shell: bash

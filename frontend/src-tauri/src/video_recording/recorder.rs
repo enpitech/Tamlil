@@ -3,10 +3,18 @@
 //! and at the end the segments are joined and muxed with the meeting's audio
 //! into `recording.mp4`.
 //!
-//! On macOS the bundled `tamlil-capture` helper (ScreenCaptureKit, see
-//! `capture/tamlil-capture.swift`) records a display or a single window; the
-//! bundled ffmpeg (avfoundation, displays only) is the fallback, and the only
-//! path on other platforms.
+//! Capture programs:
+//! * macOS: the bundled `tamlil-capture` helper (ScreenCaptureKit, see
+//!   `capture/tamlil-capture.swift`) records a display or a single window;
+//!   the bundled ffmpeg (avfoundation, displays only) is the fallback.
+//! * Windows: ffmpeg with Desktop Duplication (`ddagrab`) for displays and
+//!   GDI (`gdigrab`) for single windows; NVENC, AMF or Quick Sync when the
+//!   machine has them, x264 otherwise (`windows.rs`).
+//! * Linux: ffmpeg `x11grab` of a RandR monitor or an X window, x264 (`x11.rs`).
+//!
+//! The first segment tries the input/encoder combinations in order until one
+//! survives its first moment; the winner is remembered for the rest of the
+//! process.
 
 use anyhow::{anyhow, Context, Result};
 use log::{info, warn};
@@ -14,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::settings::VideoSettings;
@@ -21,8 +30,8 @@ use super::settings::VideoSettings;
 /// A screen or window that can be recorded.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VideoSource {
-    /// `display:<id>` / `window:<id>` for the capture helper, or the
-    /// avfoundation device index for ffmpeg.
+    /// `display:…` / `window:…` in the platform's own encoding, or the
+    /// avfoundation device index for ffmpeg on macOS.
     pub id: String,
     pub name: String,
     /// "display" or "window".
@@ -33,7 +42,7 @@ pub struct VideoSource {
 }
 
 impl VideoSource {
-    fn display(id: impl Into<String>, name: impl Into<String>) -> Self {
+    pub(crate) fn display(id: impl Into<String>, name: impl Into<String>) -> Self {
         Self { id: id.into(), name: name.into(), kind: "display".into(), app: None }
     }
 }
@@ -66,6 +75,36 @@ struct HelperWindow {
     app: String,
     #[serde(default)]
     title: String,
+}
+
+/// Test input (`TAMLIL_VIDEO_TEST_SOURCE=lavfi`): a synthetic picture, so the
+/// recorder can run where there is no screen.
+fn test_source() -> Option<String> {
+    std::env::var("TAMLIL_VIDEO_TEST_SOURCE").ok().filter(|v| !v.is_empty())
+}
+
+/// Why screen recording is not possible here, if it is not.
+pub fn support_reason() -> Result<(), String> {
+    if test_source().is_some() || cfg!(target_os = "macos") || cfg!(target_os = "windows") {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if super::x11::display_name().is_some() {
+            return Ok(());
+        }
+        return Err("Screen recording needs an X11 display (DISPLAY is not set). On Wayland, log in to an X11 session; only XWayland windows can be captured otherwise.".to_string());
+    }
+    #[allow(unreachable_code)]
+    Err("Screen recording is not available on this platform".to_string())
+}
+
+pub fn supported() -> bool {
+    support_reason().is_ok()
+}
+
+fn ffmpeg_path() -> Result<PathBuf> {
+    crate::audio::ffmpeg::find_ffmpeg_path().ok_or_else(|| anyhow!("ffmpeg is not available"))
 }
 
 /// The ScreenCaptureKit helper next to the app binary (macOS), or the path in
@@ -111,21 +150,6 @@ fn parse_helper_listing(listing: HelperListing) -> Vec<VideoSource> {
     sources
 }
 
-/// Test input (`TAMLIL_VIDEO_TEST_SOURCE=lavfi`): a synthetic picture, so the
-/// recorder can run where there is no screen.
-fn test_source() -> Option<String> {
-    std::env::var("TAMLIL_VIDEO_TEST_SOURCE").ok().filter(|v| !v.is_empty())
-}
-
-/// Screen recording is offered on macOS; other platforms come later.
-pub fn supported() -> bool {
-    cfg!(target_os = "macos") || test_source().is_some()
-}
-
-fn ffmpeg_path() -> Result<PathBuf> {
-    crate::audio::ffmpeg::find_ffmpeg_path().ok_or_else(|| anyhow!("ffmpeg is not available"))
-}
-
 /// Displays and windows that can be recorded.
 pub fn list_sources() -> Result<Vec<VideoSource>> {
     if test_source().is_some() {
@@ -138,6 +162,15 @@ pub fn list_sources() -> Result<Vec<VideoSource>> {
             Err(e) => warn!("Capture helper listing failed ({}); falling back to ffmpeg", e),
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        return super::windows::sources();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return super::x11::sources();
+    }
+    #[allow(unreachable_code)]
     if cfg!(target_os = "macos") {
         let ffmpeg = ffmpeg_path()?;
         let output = Command::new(&ffmpeg)
@@ -201,89 +234,125 @@ pub fn bitrate_kbps(settings: &VideoSettings) -> u32 {
     ((full * area).round() as u32).max(300)
 }
 
-fn input_args(source: &str, settings: &VideoSettings) -> Vec<String> {
-    let fps = settings.fps.clamp(1, 60).to_string();
-    if test_source().is_some() {
-        return vec![
-            "-re".into(),
-            "-f".into(), "lavfi".into(),
-            "-i".into(), format!("testsrc2=size=1280x720:rate={}", fps),
-        ];
-    }
-    if cfg!(target_os = "macos") {
-        return vec![
-            "-f".into(), "avfoundation".into(),
-            "-capture_cursor".into(), if settings.capture_cursor { "1".into() } else { "0".into() },
-            "-framerate".into(), fps,
-            "-i".into(), format!("{}:none", source),
-        ];
-    }
-    if cfg!(target_os = "windows") {
-        return vec![
-            "-f".into(), "gdigrab".into(),
-            "-framerate".into(), fps,
-            "-draw_mouse".into(), if settings.capture_cursor { "1".into() } else { "0".into() },
-            "-i".into(), "desktop".into(),
-        ];
-    }
-    vec![
-        "-f".into(), "x11grab".into(),
-        "-framerate".into(), fps,
-        "-draw_mouse".into(), if settings.capture_cursor { "1".into() } else { "0".into() },
-        "-i".into(), std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into()),
-    ]
+fn fps(settings: &VideoSettings) -> u32 {
+    settings.fps.clamp(1, 60)
 }
 
-fn encoder_args(settings: &VideoSettings) -> Vec<String> {
+/// Ways to open the source with ffmpeg, best first: (label, input args).
+fn input_candidates(source: &str, settings: &VideoSettings) -> Result<Vec<(String, Vec<String>)>> {
+    let fps = fps(settings);
+    if test_source().is_some() {
+        return Ok(vec![(
+            "lavfi".into(),
+            vec!["-re".into(), "-f".into(), "lavfi".into(), "-i".into(), format!("testsrc2=size=1280x720:rate={}", fps)],
+        )]);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return super::windows::input_candidates(source, fps, settings.capture_cursor);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return Ok(vec![("x11grab".into(), super::x11::input_args(source, fps, settings.capture_cursor)?)]);
+    }
+    #[allow(unreachable_code)]
+    Ok(vec![(
+        "avfoundation".into(),
+        vec![
+            "-f".into(), "avfoundation".into(),
+            "-capture_cursor".into(), if settings.capture_cursor { "1".into() } else { "0".into() },
+            "-framerate".into(), fps.to_string(),
+            "-i".into(), format!("{}:none", source),
+        ],
+    )])
+}
+
+/// Video encoders to try, best first: (encoder, pixel format).
+fn encoder_candidates(settings: &VideoSettings) -> Vec<(&'static str, &'static str)> {
+    let codec = settings.codec.as_str();
+    if test_source().is_some() {
+        return vec![(if codec == "hevc" { "libx265" } else { "libx264" }, "yuv420p")];
+    }
+    if cfg!(target_os = "macos") {
+        return match codec {
+            "h264" => vec![("h264_videotoolbox", "yuv420p"), ("libx264", "yuv420p")],
+            _ => vec![("hevc_videotoolbox", "yuv420p"), ("h264_videotoolbox", "yuv420p"), ("libx264", "yuv420p")],
+        };
+    }
+    if cfg!(target_os = "windows") {
+        let hevc = [("hevc_nvenc", "yuv420p"), ("hevc_amf", "yuv420p"), ("hevc_qsv", "nv12")];
+        let h264 = [("h264_nvenc", "yuv420p"), ("h264_amf", "yuv420p"), ("h264_qsv", "nv12")];
+        return match codec {
+            "hevc" => hevc.iter().chain([("libx265", "yuv420p")].iter()).copied().collect(),
+            "h264" => h264.iter().chain([("libx264", "yuv420p")].iter()).copied().collect(),
+            // Hardware HEVC is the small file; software HEVC is too slow for live capture
+            _ => hevc.iter().chain(h264.iter()).chain([("libx264", "yuv420p")].iter()).copied().collect(),
+        };
+    }
+    match codec {
+        "hevc" => vec![("libx265", "yuv420p")],
+        _ => vec![("libx264", "yuv420p")],
+    }
+}
+
+/// Filter and encoder arguments for one encoder.
+fn encoder_args(settings: &VideoSettings, encoder: &str, pix_fmt: &str) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
-    let mut filters: Vec<String> = Vec::new();
-    if let Some(f) = scale_factor(settings) {
-        // Even dimensions, as every encoder wants
-        filters.push(format!("scale=trunc(iw*{f}/2)*2:trunc(ih*{f}/2)*2"));
-    }
-    if !filters.is_empty() {
-        args.push("-vf".into());
-        args.push(filters.join(","));
-    }
+    // Even dimensions, as every encoder wants; smaller when asked
+    let f = scale_factor(settings).unwrap_or(1.0);
+    args.push("-vf".into());
+    args.push(format!("scale=trunc(iw*{f}/2)*2:trunc(ih*{f}/2)*2"));
     let kbps = bitrate_kbps(settings);
-    let hardware = cfg!(target_os = "macos") && test_source().is_none();
-    let codec = match settings.codec.as_str() {
-        "h264" => "h264",
-        "hevc" => "hevc",
-        _ if hardware => "hevc",
-        _ => "h264",
-    };
-    args.push("-pix_fmt".into());
-    args.push("yuv420p".into());
-    args.push("-c:v".into());
-    match (codec, hardware) {
-        ("hevc", true) => {
-            args.push("hevc_videotoolbox".into());
-            args.extend(["-allow_sw".into(), "1".into(), "-tag:v".into(), "hvc1".into()]);
-        }
-        ("h264", true) => {
-            args.push("h264_videotoolbox".into());
-            args.extend(["-allow_sw".into(), "1".into()]);
-        }
-        ("hevc", false) => {
-            args.push("libx265".into());
-            args.extend(["-preset".into(), "ultrafast".into(), "-tag:v".into(), "hvc1".into()]);
-        }
-        _ => {
-            args.push("libx264".into());
-            args.extend(["-preset".into(), "ultrafast".into(), "-tune".into(), "zerolatency".into()]);
-        }
+    args.extend(["-pix_fmt".into(), pix_fmt.into(), "-c:v".into(), encoder.into()]);
+    match encoder {
+        "hevc_videotoolbox" => args.extend(["-allow_sw".into(), "1".into(), "-tag:v".into(), "hvc1".into()]),
+        "h264_videotoolbox" => args.extend(["-allow_sw".into(), "1".into()]),
+        "libx265" => args.extend(["-preset".into(), "ultrafast".into(), "-tag:v".into(), "hvc1".into()]),
+        "libx264" => args.extend(["-preset".into(), "ultrafast".into(), "-tune".into(), "zerolatency".into()]),
+        e if e.starts_with("hevc_") => args.extend(["-tag:v".into(), "hvc1".into()]),
+        _ => {}
     }
     args.extend([
         "-b:v".into(), format!("{}k", kbps),
         "-maxrate".into(), format!("{}k", kbps * 3 / 2),
         "-bufsize".into(), format!("{}k", kbps * 2),
-        "-g".into(), (settings.fps.clamp(1, 60) * 2).to_string(),
+        "-g".into(), (fps(settings) * 2).to_string(),
         // A crash mid-recording must still leave a playable file
         "-movflags".into(), "+frag_keyframe+empty_moov+default_base_moof".into(),
         "-an".into(),
     ]);
     args
+}
+
+/// One way to run ffmpeg for a segment.
+#[derive(Debug, Clone)]
+struct Attempt {
+    label: String,
+    input: Vec<String>,
+    encoder: Vec<String>,
+}
+
+/// The attempt that worked last time, tried first from then on.
+static PREFERRED: Mutex<Option<String>> = Mutex::new(None);
+
+fn attempts(source: &str, settings: &VideoSettings) -> Result<Vec<Attempt>> {
+    let mut list = Vec::new();
+    for (input_label, input) in input_candidates(source, settings)? {
+        for (encoder, pix_fmt) in encoder_candidates(settings) {
+            list.push(Attempt {
+                label: format!("{}/{}", input_label, encoder),
+                input: input.clone(),
+                encoder: encoder_args(settings, encoder, pix_fmt),
+            });
+        }
+    }
+    if let Some(preferred) = PREFERRED.lock().ok().and_then(|p| p.clone()) {
+        if let Some(pos) = list.iter().position(|a| a.label == preferred) {
+            let a = list.remove(pos);
+            list.insert(0, a);
+        }
+    }
+    Ok(list)
 }
 
 /// Arguments for `tamlil-capture record` (everything but `--source`/`--output`).
@@ -295,7 +364,7 @@ fn helper_args(settings: &VideoSettings) -> Vec<String> {
     vec![
         "--codec".into(), codec.into(),
         "--scale".into(), scale_factor(settings).unwrap_or(1.0).to_string(),
-        "--fps".into(), settings.fps.clamp(1, 60).to_string(),
+        "--fps".into(), fps(settings).to_string(),
         "--bitrate".into(), bitrate_kbps(settings).to_string(),
         "--cursor".into(), if settings.capture_cursor { "1".into() } else { "0".into() },
     ]
@@ -306,7 +375,7 @@ fn helper_args(settings: &VideoSettings) -> Vec<String> {
 enum Backend {
     /// `tamlil-capture` (ScreenCaptureKit): displays and windows.
     Helper(PathBuf),
-    /// ffmpeg with the platform screen input: displays only.
+    /// ffmpeg with the platform screen input.
     Ffmpeg,
 }
 
@@ -324,10 +393,34 @@ pub struct ScreenRecorder {
     pub failure: Option<String>,
 }
 
+fn hide_console(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd;
+}
+
+/// Spawn and give the process a moment: an input that cannot be opened or an
+/// encoder that cannot initialise fails right away.
+fn spawn_and_check(mut cmd: Command, what: &str) -> Result<Child> {
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    hide_console(&mut cmd);
+    let mut child = cmd.spawn().with_context(|| format!("starting {}", what))?;
+    std::thread::sleep(Duration::from_millis(700));
+    if let Ok(Some(status)) = child.try_wait() {
+        let stderr = child.stderr.take().map(read_all).unwrap_or_default();
+        return Err(anyhow!("{} did not start ({}): {}", what, status, stderr.trim()));
+    }
+    Ok(child)
+}
+
 impl ScreenRecorder {
     pub fn start(meeting_folder: &Path, source: &str, settings: VideoSettings) -> Result<Self> {
         let ffmpeg = ffmpeg_path()?;
-        let helper_source = source.starts_with("display:") || source.starts_with("window:");
+        let helper_source = cfg!(target_os = "macos") && (source.starts_with("display:") || source.starts_with("window:"));
         let backend = match capture_helper_path() {
             Some(helper) if helper_source => Backend::Helper(helper),
             _ if helper_source => return Err(anyhow!("the screen-capture helper is not available")),
@@ -357,39 +450,53 @@ impl ScreenRecorder {
     fn start_segment(&mut self) -> Result<()> {
         let number = self.segments.len() + 1;
         // Both programs end the segment on 'q' from stdin and then finish the file
-        let (mut cmd, path) = match &self.backend {
+        let (child, path) = match self.backend.clone() {
             Backend::Helper(helper) => {
                 let path = self.work_dir.join(format!("segment-{:03}.mov", number));
-                let mut cmd = Command::new(helper);
+                let mut cmd = Command::new(&helper);
                 cmd.arg("record").arg("--source").arg(&self.source).arg("--output").arg(&path);
                 cmd.args(helper_args(&self.settings));
-                (cmd, path)
+                info!("🎥 Starting screen capture segment {} of {} → {}", number, self.source, path.display());
+                (spawn_and_check(cmd, "the screen capture")?, path)
             }
             Backend::Ffmpeg => {
                 let path = self.work_dir.join(format!("segment-{:03}.mp4", number));
-                let mut cmd = Command::new(&self.ffmpeg);
-                cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-                cmd.args(input_args(&self.source, &self.settings));
-                cmd.args(encoder_args(&self.settings));
-                cmd.arg(&path);
-                (cmd, path)
+                let mut last_error = None;
+                let mut started = None;
+                for attempt in attempts(&self.source, &self.settings)? {
+                    let mut cmd = Command::new(&self.ffmpeg);
+                    // No `-nostdin`: the segment is ended with 'q' on stdin so ffmpeg writes the trailer
+                    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+                    cmd.args(&attempt.input);
+                    cmd.args(&attempt.encoder);
+                    cmd.arg(&path);
+                    info!("🎥 Starting screen capture segment {} of {} with {} → {}", number, self.source, attempt.label, path.display());
+                    match spawn_and_check(cmd, &format!("screen capture ({})", attempt.label)) {
+                        Ok(child) => {
+                            if let Ok(mut p) = PREFERRED.lock() {
+                                *p = Some(attempt.label.clone());
+                            }
+                            started = Some(child);
+                            break;
+                        }
+                        Err(e) => {
+                            warn!("{}", e);
+                            last_error = Some(e);
+                        }
+                    }
+                }
+                match started {
+                    Some(child) => (child, path),
+                    None => return Err(last_error.unwrap_or_else(|| anyhow!("no way to capture the screen"))),
+                }
             }
         };
-        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-        info!("🎥 Starting screen capture segment {} of {} → {}", number, self.source, path.display());
-        let mut child = cmd.spawn().context("starting the screen capture")?;
-        // An input that cannot be opened (no permission, bad device) fails within a moment
-        std::thread::sleep(Duration::from_millis(700));
-        if let Ok(Some(status)) = child.try_wait() {
-            let stderr = child.stderr.take().map(read_all).unwrap_or_default();
-            return Err(anyhow!("screen capture did not start ({}): {}", status, stderr.trim()));
-        }
         self.segments.push(path);
         self.child = Some(child);
         Ok(())
     }
 
-    /// End the running segment gracefully (ffmpeg writes the file trailer).
+    /// End the running segment gracefully (the capture writes the file trailer).
     pub fn stop_segment(&mut self) {
         let Some(mut child) = self.child.take() else { return };
         if let Some(mut stdin) = child.stdin.take() {
@@ -497,12 +604,10 @@ fn read_all(mut stream: std::process::ChildStderr) -> String {
 }
 
 fn run_ffmpeg(ffmpeg: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new(ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"])
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .context("running ffmpeg")?;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]).args(args).stdin(Stdio::null());
+    hide_console(&mut cmd);
+    let output = cmd.output().context("running ffmpeg")?;
     if !output.status.success() {
         return Err(anyhow!("ffmpeg {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
     }
@@ -512,6 +617,18 @@ fn run_ffmpeg(ffmpeg: &Path, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests share the process-wide test-source switch; keep them from overlapping.
+    static TEST_SOURCE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn probe(ffmpeg: &Path, file: &Path) -> String {
+        let out = Command::new(ffmpeg).args(["-hide_banner", "-i", &file.to_string_lossy()]).output().unwrap();
+        String::from_utf8_lossy(&out.stderr).to_string()
+    }
+
+    fn ffmpeg_has(ffmpeg: &Path, what: &str, name: &str) -> bool {
+        Command::new(ffmpeg).args(["-hide_banner", what]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains(name)).unwrap_or(false)
+    }
 
     #[test]
     fn parses_avfoundation_screens() {
@@ -580,24 +697,38 @@ mod tests {
     fn software_encoder_args_are_well_formed() {
         let mut s = VideoSettings::default();
         s.scale = "half".into();
-        let args = encoder_args(&s);
+        let args = encoder_args(&s, "libx264", "yuv420p");
         assert!(args.windows(2).any(|w| w[0] == "-vf" && w[1].starts_with("scale=")));
         assert!(args.contains(&"-an".to_string()));
         assert!(args.windows(2).any(|w| w[0] == "-b:v" && w[1] == "750k"));
+        assert!(args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "libx264"));
+        let hw = encoder_args(&s, "hevc_nvenc", "yuv420p");
+        assert!(hw.windows(2).any(|w| w[0] == "-tag:v" && w[1] == "hvc1"));
+        assert!(!hw.contains(&"-preset".to_string()));
+    }
+
+    #[test]
+    fn encoder_candidates_end_in_software() {
+        let mut s = VideoSettings::default();
+        for codec in ["auto", "hevc", "h264"] {
+            s.codec = codec.into();
+            let c = encoder_candidates(&s);
+            assert!(!c.is_empty());
+            let last = c.last().unwrap().0;
+            assert!(last == "libx264" || last == "libx265", "{}: {:?}", codec, c);
+        }
     }
 
     /// Full lifecycle on a synthetic source: start, pause, resume, stop, join,
     /// mux with a generated audio track. Needs ffmpeg with lavfi and libx264.
     #[test]
     fn records_pauses_and_muxes() {
+        let _guard = TEST_SOURCE_LOCK.lock().unwrap();
         let Some(ffmpeg) = crate::audio::ffmpeg::find_ffmpeg_path() else {
             eprintln!("ffmpeg not found; skipping");
             return;
         };
-        let has = |what: &str, name: &str| {
-            Command::new(&ffmpeg).args(["-hide_banner", what]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains(name)).unwrap_or(false)
-        };
-        if !has("-demuxers", "lavfi") || !has("-encoders", "libx264") {
+        if !ffmpeg_has(&ffmpeg, "-demuxers", "lavfi") || !ffmpeg_has(&ffmpeg, "-encoders", "libx264") {
             eprintln!("ffmpeg lacks lavfi or libx264; skipping");
             return;
         }
@@ -621,10 +752,59 @@ mod tests {
 
         assert!(out.exists());
         assert!(!dir.path().join("video").exists(), "work folder is removed");
-        let probe = Command::new(&ffmpeg).args(["-hide_banner", "-i", &out.to_string_lossy()]).output().unwrap();
-        let info = String::from_utf8_lossy(&probe.stderr);
+        let info = probe(&ffmpeg, &out);
         assert!(info.contains("Video: h264"), "{}", info);
         assert!(info.contains("Audio: aac"), "{}", info);
         assert!(info.contains("640x360"), "half of 1280x720 expected: {}", info);
+    }
+
+    /// Linux: list the X display and a window of our own, record each for a
+    /// moment through x11grab. Runs under Xvfb in CI; skipped without DISPLAY.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_lists_and_records_display_and_window() {
+        let _guard = TEST_SOURCE_LOCK.lock().unwrap();
+        std::env::remove_var("TAMLIL_VIDEO_TEST_SOURCE");
+        if super::super::x11::display_name().is_none() {
+            eprintln!("no DISPLAY; skipping");
+            return;
+        }
+        let Some(ffmpeg) = crate::audio::ffmpeg::find_ffmpeg_path() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        if !ffmpeg_has(&ffmpeg, "-devices", "x11grab") {
+            eprintln!("ffmpeg lacks x11grab; skipping");
+            return;
+        }
+        assert!(supported());
+        let window = super::super::x11::test_support::open("Tamlil test window", 320, 240).expect("open a window");
+        std::thread::sleep(Duration::from_millis(300));
+
+        let sources = list_sources().expect("list sources");
+        let display = sources.iter().find(|s| s.kind == "display").expect("a display is listed");
+        assert!(display.name.contains('×'), "{:?}", display);
+        let listed = sources.iter().find(|s| s.id == format!("window:{}", window.id)).expect("our window is listed");
+        assert_eq!(listed.name, "Tamlil test window");
+        assert_eq!(listed.app.as_deref(), Some("TamlilTest"));
+
+        let mut settings = VideoSettings::default();
+        settings.fps = 10;
+        settings.scale = "full".into();
+        let dir = tempfile::tempdir().unwrap();
+        let rec = ScreenRecorder::start(dir.path(), &listed.id, settings.clone()).expect("start window capture");
+        std::thread::sleep(Duration::from_millis(1500));
+        let out = rec.finish(None).expect("finish window capture");
+        let info = probe(&ffmpeg, &out);
+        assert!(info.contains("Video: h264"), "{}", info);
+        assert!(info.contains("320x240"), "window size expected: {}", info);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let rec = ScreenRecorder::start(dir2.path(), &display.id, settings).expect("start display capture");
+        std::thread::sleep(Duration::from_millis(1200));
+        let out = rec.finish(None).expect("finish display capture");
+        let info = probe(&ffmpeg, &out);
+        assert!(info.contains("Video: h264"), "{}", info);
+        drop(window);
     }
 }

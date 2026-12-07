@@ -270,7 +270,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
               Screen recording for meetings started with Record video. Hardware encoding is used where available.
             </p>
             {!isMac && (
-              <p className="text-xs text-gray-500 mt-1">Video recording is available on macOS for now.</p>
+              <p className="text-xs text-gray-500 mt-1">Records a display or a single window on macOS (ScreenCaptureKit), Windows (Desktop Duplication, NVENC/AMF/Quick Sync when present) and Linux X11 sessions.</p>
             )}
           </div>
 

@@ -10,6 +10,14 @@
 
 The build workflow runs the Tauri CLI directly for CI builds so compiler and bundler errors appear as annotations. Unsigned macOS builds are ad-hoc signed.
 
+### Auto-update from the rolling release
+
+Continuous builds carry the CI run number as a numeric pre-release suffix (`0.5.0-131`), so every push to `main` is newer than the one before and a versioned release (`0.5.0`) is newer than all of them. The publish job writes `latest.json` into the `latest` pre-release, and the app's updater (`plugins.updater.endpoints` in `tauri.conf.json`) reads `releases/download/latest/latest.json` at startup and from Settings.
+
+This only works when the bundles are signed with the real updater key: `latest.json` is written only when the `TAURI_SIGNING_PRIVATE_KEY` secret is set (the step warns otherwise, and the release notes say auto-update is off). Linux AppImages are rebuilt after bundling, so they are not in the manifest yet; macOS and Windows are.
+
+If the private key for the public key in `tauri.conf.json` is lost: run `pnpm tauri signer generate -w ~/.tauri/tamlil.key` locally, put the new public key in `plugins.updater.pubkey`, store the private key as the secret, and tell users of earlier builds to reinstall once.
+
 ## Versioned releases
 
 [`release.yml`](../.github/workflows/release.yml) (manual trigger) creates a draft GitHub release named after the version in `frontend/src-tauri/tauri.conf.json`, builds signed macOS and Windows bundles and uploads them with the updater manifest.

@@ -18,7 +18,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import type { VideoSettings } from '@/components/RecordingSettings';
 
 type VideoSource = { id: string; name: string; kind: 'display' | 'window'; app?: string };
-type VideoSupport = { supported: boolean; sources: VideoSource[] };
+type VideoSupport = { supported: boolean; sources: VideoSource[]; reason?: string };
 import { TranscriptionEngineBadge } from '@/components/TranscriptionEngineBadge';
 
 interface RecordingControlsProps {
@@ -72,6 +72,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
   // Tamlil: start modes (transcribe / audio / video)
   const [videoSupported, setVideoSupported] = useState(false);
+  const [videoUnsupportedReason, setVideoUnsupportedReason] = useState<string | null>(null);
   const [videoSources, setVideoSources] = useState<VideoSource[]>([]);
   const [loadingSources, setLoadingSources] = useState(false);
   const [preferredSource, setPreferredSource] = useState<string | null>(null);
@@ -85,6 +86,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         const support = await invoke<VideoSupport>('video_recording_support');
         if (cancelled) return;
         setVideoSupported(support.supported);
+        setVideoUnsupportedReason(support.reason ?? null);
         setVideoSources(support.sources);
         const settings = await invoke<VideoSettings>('get_video_settings');
         if (!cancelled && settings.source) {
@@ -588,7 +590,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                                   </TooltipTrigger>
                                 </PopoverTrigger>
                                 <TooltipContent>
-                                  <p>{videoSupported ? 'Record video' : 'Video recording is available on macOS for now'}</p>
+                                  <p className="max-w-xs">{videoSupported ? 'Record video' : (videoUnsupportedReason ?? 'Video recording is not available here')}</p>
                                 </TooltipContent>
                               </Tooltip>
                               <PopoverContent className="w-80 p-2 max-h-80 overflow-y-auto">

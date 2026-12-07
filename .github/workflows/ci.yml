@@ -46,7 +46,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
+          sudo apt-get install -y xvfb libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libasound2-dev libopenblas-dev libx11-dev libxtst-dev libxrandr-dev cmake clang
 
       - name: Setup pnpm
@@ -98,7 +98,8 @@ jobs:
         run: |
           set -o pipefail
           LOG="$RUNNER_TEMP/tauri-tests.log"
-          if ! cargo test --lib --no-fail-fast 2>&1 | tee "$LOG"; then
+          # Under a virtual X display so the screen-recording tests run (x11grab)
+          if ! xvfb-run -a -s "-screen 0 1280x720x24" cargo test --lib --no-fail-fast 2>&1 | tee "$LOG"; then
             grep -nE -A2 '^test .* FAILED$|panicked at|^error(\[|:)|^\s+--> |^failures:|overflowed its stack|SIGSEGV|SIGABRT|signal: |process didn.t exit successfully|test result: FAILED' "$LOG" | head -80 | while IFS= read -r line; do
               echo "::error title=cargo test (tauri)::${line}"
             done
@@ -181,14 +182,57 @@ jobs:
             src=$(find dist -type f -not -path 'dist/stable/*' -name "$1" | sort | head -n1)
             if [[ -n "$src" ]]; then cp "$src" "dist/stable/$2"; echo "  $2 <- $(basename "$src")"; fi
           }
-          alias_first '*.dmg'        'Tamlil-macos-arm64.dmg'
-          alias_first '*.app.tar.gz' 'Tamlil-macos-arm64.app.tar.gz'
-          alias_first '*.msi'        'Tamlil-windows-x64.msi'
-          alias_first '*.exe'        'Tamlil-windows-x64-setup.exe'
-          alias_first '*.deb'        'Tamlil-linux-x64.deb'
-          alias_first '*.AppImage'   'Tamlil-linux-x64.AppImage'
+          alias_first '*.dmg'            'Tamlil-macos-arm64.dmg'
+          alias_first '*.app.tar.gz'     'Tamlil-macos-arm64.app.tar.gz'
+          alias_first '*.app.tar.gz.sig' 'Tamlil-macos-arm64.app.tar.gz.sig'
+          alias_first '*.msi'            'Tamlil-windows-x64.msi'
+          alias_first '*.msi.sig'        'Tamlil-windows-x64.msi.sig'
+          alias_first '*.exe'            'Tamlil-windows-x64-setup.exe'
+          alias_first '*.exe.sig'        'Tamlil-windows-x64-setup.exe.sig'
+          alias_first '*.deb'            'Tamlil-linux-x64.deb'
+          alias_first '*.AppImage'       'Tamlil-linux-x64.AppImage'
           COUNT=$(find dist -type f \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.sig' \) | wc -l)
           echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+
+      # The app's updater reads releases/download/latest/latest.json. Signatures
+      # only verify against the real key, so the manifest is written only when
+      # the TAURI_SIGNING_PRIVATE_KEY secret signed the bundles.
+      - name: Write the updater manifest (latest.json)
+        id: manifest
+        if: ${{ steps.files.outputs.count != '0' }}
+        shell: bash
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [[ "$HAS_SIGNING_KEY" != "true" ]]; then
+            echo "::warning::No TAURI_SIGNING_PRIVATE_KEY secret: the bundles cannot be auto-updates, latest.json is not written."
+            echo "written=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          VERSION=$(grep -o '"version": "[^"]*"' frontend/src-tauri/tauri.conf.json | cut -d'"' -f4)
+          VERSION="${VERSION%%-*}-${GITHUB_RUN_NUMBER}"
+          BASE="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/latest"
+          NOTES="Build of main @ ${GITHUB_SHA::7}"
+          platform() { # platform <key> <stable asset name>
+            local sig="dist/stable/$2.sig"
+            if [[ -f "dist/stable/$2" && -f "$sig" ]]; then
+              jq -n --arg url "$BASE/$2" --arg sig "$(cat "$sig")" '{url: $url, signature: $sig}' | jq --arg key "$1" '{($key): .}'
+            fi
+          }
+          {
+            platform darwin-aarch64 Tamlil-macos-arm64.app.tar.gz
+            platform windows-x86_64 Tamlil-windows-x64-setup.exe
+          } | jq -s 'add // {}' > /tmp/platforms.json
+          if [[ "$(jq 'length' /tmp/platforms.json)" == "0" ]]; then
+            echo "::warning::No signed bundle for any platform; latest.json is not written."
+            echo "written=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          jq -n --arg version "$VERSION" --arg notes "$NOTES" --arg date "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
+            --slurpfile platforms /tmp/platforms.json \
+            '{version: $version, notes: $notes, pub_date: $date, platforms: $platforms[0]}' > dist/stable/latest.json
+          cat dist/stable/latest.json
+          echo "written=true" >> "$GITHUB_OUTPUT"
 
       - name: Refresh the "latest" pre-release
         if: ${{ steps.files.outputs.count != '0' }}
@@ -197,8 +241,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION=$(grep -o '"version": "[^"]*"' frontend/src-tauri/tauri.conf.json | cut -d'"' -f4)
+          VERSION="${VERSION%%-*}-${GITHUB_RUN_NUMBER}"
           SHORT_SHA="${GITHUB_SHA::7}"
-          NOTES="Automated build of \`main\` @ ${SHORT_SHA} (app version ${VERSION}, built $(date -u +'%Y-%m-%d %H:%M UTC')).
+          if [[ "${{ steps.manifest.outputs.written }}" == "true" ]]; then
+            UPDATE_NOTE="Installed copies of Tamlil update themselves to this build (Settings → check for updates, or the prompt at startup)."
+          else
+            UPDATE_NOTE="Auto-update is off for this build (no updater signing key in CI); download and install manually."
+          fi
+          NOTES="Automated build of \`main\` @ ${SHORT_SHA} (app version ${VERSION}, built $(date -u +'%Y-%m-%d %H:%M UTC')). ${UPDATE_NOTE}
 
           These bundles are **unsigned** (ad-hoc on macOS: right-click → Open on first launch, or run \`xattr -dr com.apple.quarantine Tamlil.app\`). They are refreshed on every push to main; use the versioned releases for anything you distribute.
 
@@ -212,6 +262,6 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "Latest build from main (${SHORT_SHA})" \
             --notes "$NOTES" \
-            $(find dist -type f \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.sig' \) | sort)
+            $(find dist -type f \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.sig' -o -name 'latest.json' \) | sort)
           echo "### Downloads refreshed" >> "$GITHUB_STEP_SUMMARY"
           echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/latest" >> "$GITHUB_STEP_SUMMARY"
