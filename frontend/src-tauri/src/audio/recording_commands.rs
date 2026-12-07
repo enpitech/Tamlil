@@ -1150,6 +1150,16 @@ pub async fn get_meeting_folder_path() -> Result<Option<String>, String> {
     }
 }
 
+/// Tamlil: a speaker of the current recording got a new label; update the
+/// lines the recording saver already holds (and transcripts.json).
+pub fn relabel_saved_speaker(index: u32, label: &str) {
+    if let Ok(guard) = RECORDING_MANAGER.lock() {
+        if let Some(manager) = guard.as_ref() {
+            manager.relabel_speaker(index, label);
+        }
+    }
+}
+
 /// Get accumulated transcript segments from current recording session
 /// Used for syncing frontend state after page reload during active recording
 #[tauri::command]

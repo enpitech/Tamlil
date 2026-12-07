@@ -258,6 +258,7 @@ pub fn start_transcription_task<R: Runtime>(
                                             .and_then(|(audio, device)| crate::speaker_id::identify(audio, device.clone()));
                                         if let Some(s) = speaker.as_ref().filter(|s| s.relabeled) {
                                             // A remembered voice was recognised: earlier lines with this index get the name
+                                            crate::audio::recording_commands::relabel_saved_speaker(s.index, &s.label);
                                             let _ = app_clone.emit("speaker-renamed", s);
                                         }
                                         // PERFORMANCE: Only log transcription results, not every processing step

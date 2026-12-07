@@ -122,6 +122,7 @@ pub async fn speaker_id_name_speaker<R: Runtime>(
     name: String,
 ) -> Result<super::SpeakerLabel, String> {
     let label = super::name_speaker(index, &name).map_err(|e| e.to_string())?;
+    crate::audio::recording_commands::relabel_saved_speaker(label.index, &label.label);
     let _ = app.emit("speaker-renamed", &label);
     Ok(label)
 }
@@ -137,6 +138,7 @@ pub async fn speaker_profiles_rename<R: Runtime>(app: AppHandle<R>, id: String, 
     let profile = super::profiles::with(|s| s.get(&id).cloned()).flatten();
     if let Some(profile) = profile {
         for label in super::relabel_profile(&id, Some(&super::profile_label(&profile))) {
+            crate::audio::recording_commands::relabel_saved_speaker(label.index, &label.label);
             let _ = app.emit("speaker-renamed", &label);
         }
     }

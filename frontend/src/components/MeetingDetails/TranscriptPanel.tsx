@@ -76,7 +76,7 @@ export function TranscriptPanel({
       // Remember the voice when this meeting's speakers are still in memory (just recorded)
       invoke('speaker_id_name_speaker', { index, name }).catch(() => { /* older meeting: label only */ });
       await onRefetchTranscripts?.();
-      toast.success(`Renamed to ${name}`);
+      toast.success(`Renamed to ${/^(me|אני)$/i.test(name.trim()) ? 'You' : name}`);
     } catch (err) {
       toast.error('Could not rename speaker', { description: err instanceof Error ? err.message : String(err) });
     }

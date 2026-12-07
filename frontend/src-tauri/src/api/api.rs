@@ -396,13 +396,28 @@ pub async fn api_rename_meeting_speaker<R: Runtime>(
     old_speaker: String,
     new_speaker: String,
 ) -> Result<u64, String> {
-    let new_speaker = new_speaker.trim().to_string();
+    let new_speaker = crate::speaker_id::stored_label(&new_speaker);
     if new_speaker.is_empty() {
         return Err("Speaker name must not be empty".to_string());
     }
-    TranscriptsRepository::rename_speaker(state.db_manager.pool(), &meeting_id, &old_speaker, &new_speaker)
+    let pool = state.db_manager.pool();
+    let rows = TranscriptsRepository::rename_speaker(pool, &meeting_id, &old_speaker, &new_speaker)
         .await
-        .map_err(|e| format!("Failed to rename speaker: {}", e))
+        .map_err(|e| format!("Failed to rename speaker: {}", e))?;
+    // The transcripts.json next to the audio follows the database
+    let folder: Option<Option<String>> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
+        .bind(&meeting_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    if let Some(folder) = folder.flatten().filter(|f| !f.is_empty()) {
+        match crate::speaker_id::rename_in_transcript_file(std::path::Path::new(&folder), &old_speaker, &new_speaker) {
+            Ok(n) => log_info!("Renamed speaker '{}' → '{}' in {} lines of transcripts.json", old_speaker, new_speaker, n),
+            Err(e) => log_warn!("Could not update transcripts.json after renaming a speaker: {}", e),
+        }
+    }
+    Ok(rows)
 }
 
 #[tauri::command]

@@ -147,6 +147,43 @@ pub fn profile_label(profile: &profiles::VoiceProfile) -> String {
     }
 }
 
+/// The label stored for a name typed by the user: "me" (or "אני") is "You".
+pub fn stored_label(name: &str) -> String {
+    let name = name.trim();
+    if profiles::is_me_alias(name) {
+        "You".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Rename a speaker in a meeting folder's transcripts.json (the copy next to
+/// the audio, kept in step with the database). Returns the lines changed.
+pub fn rename_in_transcript_file(folder: &Path, old: &str, new: &str) -> Result<usize> {
+    let path = folder.join("transcripts.json");
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let mut json: serde_json::Value = serde_json::from_str(&text)?;
+    let mut changed = 0;
+    if let Some(segments) = json.get_mut("segments").and_then(|s| s.as_array_mut()) {
+        for segment in segments.iter_mut() {
+            if segment.get("speaker").and_then(|v| v.as_str()) == Some(old) {
+                segment["speaker"] = serde_json::Value::String(new.to_string());
+                changed += 1;
+            }
+        }
+    }
+    if changed > 0 {
+        json["last_updated"] = serde_json::Value::String(chrono::Utc::now().to_rfc3339());
+        let tmp = folder.join(".transcripts.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&json)?)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(changed)
+}
+
 /// Current label of every speaker in the recording.
 pub fn current_labels() -> Vec<SpeakerLabel> {
     TRACKER
@@ -694,5 +731,36 @@ mod tests {
     fn default_state() {
         assert!(model_path().is_none() || model_path().is_some());
         assert!(is_enabled());
+    }
+}
+
+#[cfg(test)]
+mod rename_file_tests {
+    use super::*;
+
+    #[test]
+    fn renames_speaker_in_transcript_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcripts.json");
+        std::fs::write(
+            &path,
+            r#"{"version":"1.0","segments":[{"id":"a","text":"hi","speaker":"Speaker 1","speaker_index":1},{"id":"b","text":"yo","speaker":"You","speaker_index":0},{"id":"c","text":"ok","speaker":"Speaker 1","speaker_index":1}],"total_segments":3}"#,
+        )
+        .unwrap();
+        assert_eq!(rename_in_transcript_file(dir.path(), "Speaker 1", "Dana").unwrap(), 2);
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let speakers: Vec<&str> = json["segments"].as_array().unwrap().iter().map(|s| s["speaker"].as_str().unwrap()).collect();
+        assert_eq!(speakers, vec!["Dana", "You", "Dana"]);
+        assert_eq!(json["total_segments"], 3, "other fields are kept");
+        assert!(json.get("last_updated").is_some());
+        assert_eq!(rename_in_transcript_file(dir.path(), "Nobody", "X").unwrap(), 0);
+        assert_eq!(rename_in_transcript_file(&dir.path().join("missing"), "a", "b").unwrap(), 0);
+    }
+
+    #[test]
+    fn me_is_stored_as_you() {
+        assert_eq!(stored_label(" me "), "You");
+        assert_eq!(stored_label("אני"), "You");
+        assert_eq!(stored_label("Dana"), "Dana");
     }
 }

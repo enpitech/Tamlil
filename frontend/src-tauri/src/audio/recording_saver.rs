@@ -464,6 +464,31 @@ impl RecordingSaver {
         self.meeting_folder.as_ref()
     }
 
+    /// Tamlil: a speaker was named mid-recording; give the lines already
+    /// held this label too, so transcripts.json matches what the user sees.
+    pub fn relabel_speaker(&self, index: u32, label: &str) {
+        let changed = match self.transcript_segments.lock() {
+            Ok(mut segments) => {
+                let mut n = 0;
+                for s in segments.iter_mut().filter(|s| s.speaker_index == Some(index)) {
+                    if s.speaker.as_deref() != Some(label) {
+                        s.speaker = Some(label.to_string());
+                        n += 1;
+                    }
+                }
+                n
+            }
+            Err(_) => 0,
+        };
+        if changed > 0 {
+            if let Some(folder) = &self.meeting_folder {
+                if let Err(e) = self.write_transcripts_json(folder) {
+                    warn!("Failed to write transcripts after renaming a speaker: {}", e);
+                }
+            }
+        }
+    }
+
     /// Get accumulated transcript segments (for reload sync)
     pub fn get_transcript_segments(&self) -> Vec<TranscriptSegment> {
         if let Ok(segments) = self.transcript_segments.lock() {

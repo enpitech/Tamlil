@@ -519,6 +519,11 @@ impl RecordingManager {
         self.recording_saver.add_transcript_segment(segment);
     }
 
+    /// Tamlil: apply a speaker's new label to the lines saved so far
+    pub fn relabel_speaker(&self, index: u32, label: &str) {
+        self.recording_saver.relabel_speaker(index, label);
+    }
+
     /// Add a transcript chunk to be saved later (legacy method)
     pub fn add_transcript_chunk(&self, text: String) {
         self.recording_saver.add_transcript_chunk(text);
