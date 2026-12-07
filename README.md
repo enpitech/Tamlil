@@ -48,6 +48,37 @@ No cloud, no account, no telemetry. Built for Hebrew and mixed Hebrew/English me
 - **Yours, on your machine**: no cloud, no account, no telemetry. Settings → Preferences shows everything the app stores and can reset it or uninstall completely.
 - **Keeps itself current**: the app checks the latest build at startup and installs it on request; every push to `main` becomes an update.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/tamlil/screenshots/home-recording.png" alt="Live Hebrew and English transcript with a speaker avatar and name on every line"></td>
+    <td width="50%"><img src="docs/tamlil/screenshots/home-video-picker.png" alt="The three start buttons and the picker listing displays and application windows to record"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Live transcript: every voice gets an avatar and a name</sub></td>
+    <td align="center"><sub>Transcribe, record audio, or record a display or a single window</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/tamlil/screenshots/meeting-details.png" alt="A saved meeting: transcript with speakers on the left, a summary written in Hebrew on the right"></td>
+    <td><img src="docs/tamlil/screenshots/settings-language.png" alt="Settings, Language tab: Hebrew routed to the ivrit.ai streaming model and Gemma 4, English to Parakeet"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>A saved meeting with its summary, written in Hebrew</sub></td>
+    <td align="center"><sub>Settings → Language: the models each language uses</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/tamlil/screenshots/settings-video.png" alt="Settings, Recordings tab: codec, picture size, frame rate, quality and cursor options with a storage estimate"></td>
+    <td><img src="docs/tamlil/screenshots/settings-speakers.png" alt="Settings, Transcription tab: speaker identification with two remembered voices, one marked as me"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Video recording: codec, size, frame rate, quality, storage estimate</sub></td>
+    <td align="center"><sub>Remembered voices, and which one is you</sub></td>
+  </tr>
+</table>
+
+<sub>Rendered from the app's own UI by <code>frontend/scripts/readme-screenshots.mjs</code> with sample meeting content.</sub>
+
 ## How language routing works
 
 <p align="center">

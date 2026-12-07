@@ -28,13 +28,25 @@ import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioF
 
 // Self-hosted (next/font/local): the build must not depend on Google Fonts being
 // reachable, and the desktop app renders the same offline. Latin glyphs only;
-// Hebrew falls back to the system font as before.
+// Hebrew comes from Assistant below.
 const sourceSans3 = localFont({
   src: './fonts/SourceSans3-latin.woff2',
   weight: '200 900',
   style: 'normal',
   display: 'swap',
   variable: '--font-source-sans-3',
+})
+
+// Tamlil: Assistant (OFL) is the Hebrew companion of Source Sans, so Hebrew
+// text matches the Latin instead of falling back to whatever the OS has.
+// Hebrew range only; Latin keeps coming from Source Sans 3.
+const assistant = localFont({
+  src: './fonts/Assistant-hebrew.woff2',
+  weight: '200 800',
+  style: 'normal',
+  display: 'swap',
+  variable: '--font-assistant',
+  declarations: [{ prop: 'unicode-range', value: 'U+0590-05FF, U+FB1D-FB4F, U+20AA, U+200C-2010' }],
 })
 
 // Module-level component — stable reference across RootLayout re-renders.
@@ -236,7 +248,7 @@ export default function RootLayout({
 
   return (
     <html lang="en">
-      <body className={`${sourceSans3.variable} font-sans antialiased`}>
+      <body className={`${sourceSans3.variable} ${assistant.variable} font-sans antialiased`}>
           <RecordingStateProvider>
             <TranscriptProvider>
               <ConfigProvider>

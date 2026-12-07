@@ -10,7 +10,10 @@ module.exports = {
   	extend: {
   		fontFamily: {
   			sans: [
-  				'var(--font-source-sans-3)'
+  				'var(--font-source-sans-3)',
+  				'var(--font-assistant)',
+  				'system-ui',
+  				'sans-serif'
   			]
   		},
   		colors: {

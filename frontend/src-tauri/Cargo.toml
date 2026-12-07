@@ -1,6 +1,6 @@
 [package]
 name = "tamlil"
-version = "0.4.1"
+version = "0.5.0"
 description = "Tamlil: local meeting recording, Hebrew-first transcription and summaries (fork of Meetily)"
 authors = ["Enpitech", "Sujith S"]
 license = "MIT"
