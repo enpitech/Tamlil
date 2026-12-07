@@ -1,0 +1,8 @@
+# Pinned: rustc 1.100 moved cargo's build-script output one directory deeper
+# (target/debug/build/<crate>/<hash>/out). tauri-build 2.6 finds the target
+# directory by walking three parents up from OUT_DIR, so on 1.100 it copies the
+# llama-helper sidecar to target/debug/build/llama-helper, a file that then
+# blocks cargo from creating llama-helper's own build directory. Drop the pin
+# once the Tauri build dependency understands the new layout.
+[toolchain]
+channel = "1.99.1"
