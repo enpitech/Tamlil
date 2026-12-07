@@ -35,10 +35,22 @@ No cloud, no account, no telemetry. Built for Hebrew and mixed Hebrew/English me
 
 <br>
 
+## Features
+
+- **Three ways to start a meeting**: *Transcribe* (live transcript only, nothing saved but the text), *Record audio* (audio file plus transcript) and *Record video* (screen recording plus audio and transcript, macOS first). Pause and resume at any time.
+- **Hebrew first, 50+ languages**: out of the box Hebrew runs on [ivrit.ai](https://www.ivrit.ai/)'s streaming model (69 MB, real-time on a laptop CPU), English on NVIDIA Parakeet, and the ivrit.ai whisper models are a click away when accuracy matters more than speed. Switch the language or the model from the recording bar.
+- **Language routing**: map each language to its own transcription and summary models in Settings → Language. On *Auto Detect* the language is identified from the first seconds of speech and the right models take over for the rest of the meeting.
+- **Speakers told apart by voice**: every voice gets a stable label and a drawn avatar, during the recording and in the saved meeting. Name a speaker once and Tamlil recognises the voice in later meetings; mark your own voice so you are always "You". Works for imported and re-transcribed files too.
+- **Summaries in the meeting's language**: Hebrew meetings get Hebrew summaries, with no English in between. Gemma 4 is the default (12B on 16 GB machines, E4B on 8 GB); DictaLM 3.0 and 2.0 are built-in Hebrew alternatives, and Ollama, Claude, Groq or OpenRouter can be used instead.
+- **Import audio and video**: drop in a WAV, MP3, M4A, FLAC, OGG or WMA, or a video (MP4, MOV, MKV, WebM, AVI and more; only the audio track is used) and get a transcribed meeting with speakers.
+- **Screen recording that fits on disk**: hardware HEVC or H.264 encoding, picture size at full, half or quarter scale, frame rate and quality presets with a storage estimate, and the cursor on or off. Pauses are cut out and the video is muxed with the meeting audio into one file next to the transcript.
+- **Any model you like**: add any whisper.cpp `.bin` or GGUF model from a URL or a file; experimental Hebrew variants are listed and marked as such.
+- **Yours, on your machine**: no cloud, no account, no telemetry. Settings → Preferences shows everything the app stores and can reset it or uninstall completely.
+
 ## How language routing works
 
 <p align="center">
-  <img src="docs/tamlil/routing.svg" alt="Diagram: meeting audio goes through language identification; Hebrew is routed to ivrit.ai whisper and a Hebrew summary, English to the default models, other languages to the global settings" width="100%">
+  <img src="docs/tamlil/routing.svg" alt="Diagram: meeting audio goes through language identification; Hebrew is routed to the ivrit.ai model and a Hebrew summary, English to the default models, other languages to the global settings" width="100%">
 </p>
 
 In **Settings → Language** map each language to its transcription and summary models. On *Auto Detect*, Tamlil identifies the language from the first seconds of speech and switches models for the rest of the meeting; routed languages get summaries written directly in that language. Any whisper.cpp `.bin` or GGUF model can be added from a URL or a file.
@@ -47,7 +59,7 @@ In **Settings → Language** map each language to its transcription and summary 
 - **Build from source**: `cd frontend && pnpm install && ./clean_run.sh`. Details and architecture in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
 - **CI and releases**: every push tests, bundles and refreshes the `latest` pre-release; signed versioned releases are manual. See [docs/RELEASING.md](docs/RELEASING.md).
 - **Reset or uninstall**: Settings → Preferences → *Storage, reset and uninstall* shows everything stored on the machine and can reset it (keeping the models or not) or uninstall the app completely. If the app is already gone, run `scripts/uninstall-macos.sh`, `scripts/uninstall-windows.ps1` or `scripts/uninstall-linux.sh` (`--keep-models` keeps the downloaded models).
-- **Upstream**: fork of [Meetily](https://github.com/Zackriya-Solutions/meeting-minutes) (MIT). Fork code lives in `model_registry/` and `language_routing/`; sync with `git fetch upstream main && git rebase upstream/main`.
+- **Upstream**: fork of [Meetily](https://github.com/Zackriya-Solutions/meeting-minutes) (MIT). Fork code lives in `model_registry/`, `language_routing/`, `speaker_id/`, `video_recording/`, `parakeet_engine/zipformer.rs` and `maintenance.rs`; sync with `git fetch upstream main && git rebase upstream/main`.
 
 ## Credits
 
