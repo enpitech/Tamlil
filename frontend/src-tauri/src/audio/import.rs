@@ -547,6 +547,9 @@ async fn run_import<R: Runtime>(
 
     // Process each speech segment
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();
+    // Who said what: same voice clustering as a live recording, nobody is "You".
+    let mut file_speakers = crate::speaker_id::FileSpeakers::new();
+    let mut speaker_labels: Vec<Option<String>> = Vec::new();
     let mut total_confidence = 0.0f32;
 
     for (i, segment) in processable_segments.iter().enumerate() {
@@ -603,6 +606,7 @@ async fn run_import<R: Runtime>(
                 i + 1, processable_count, segment_duration_sec, conf,
                 if trimmed.len() > 80 { let mut end = 80; while !trimmed.is_char_boundary(end) { end -= 1; } &trimmed[..end] } else { trimmed }
             );
+            speaker_labels.push(file_speakers.as_mut().and_then(|s| s.label(&segment.samples)));
             all_transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
             total_confidence += conf;
         } else {
@@ -631,7 +635,13 @@ async fn run_import<R: Runtime>(
     emit_progress(&app, "saving", 85, "Creating meeting...");
 
     // Create transcript segments
-    let segments = create_transcript_segments(&all_transcripts);
+    let mut segments = create_transcript_segments(&all_transcripts);
+    for (segment, speaker) in segments.iter_mut().zip(speaker_labels) {
+        segment.speaker = speaker;
+    }
+    if let Some(speakers) = file_speakers.as_ref() {
+        info!("Speaker identification found {} voice(s)", speakers.speaker_count());
+    }
 
     // Save to database
     let app_state = app
@@ -720,8 +730,8 @@ async fn create_meeting_with_transcripts(
     // Insert transcripts
     for segment in segments {
         sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&segment.id)
         .bind(&meeting_id)
@@ -730,6 +740,7 @@ async fn create_meeting_with_transcripts(
         .bind(segment.audio_start_time)
         .bind(segment.audio_end_time)
         .bind(segment.duration)
+        .bind(segment.speaker.as_deref())
         .execute(&mut *tx)
         .await
         .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
@@ -927,7 +938,7 @@ pub async fn select_and_validate_audio_command<R: Runtime>(
         app_clone
             .dialog()
             .file()
-            .add_filter("Audio Files", &AUDIO_EXTENSIONS.iter().map(|s| *s).collect::<Vec<_>>())
+            .add_filter("Audio and Video Files", &AUDIO_EXTENSIONS.iter().map(|s| *s).collect::<Vec<_>>())
             .blocking_pick_file()
     })
     .await
@@ -1014,6 +1025,8 @@ mod tests {
         assert!(AUDIO_EXTENSIONS.contains(&"mp4"));
         assert!(AUDIO_EXTENSIONS.contains(&"wav"));
         assert!(AUDIO_EXTENSIONS.contains(&"mp3"));
+        assert!(AUDIO_EXTENSIONS.contains(&"mov"));
+        assert!(AUDIO_EXTENSIONS.contains(&"avi"));
         assert!(!AUDIO_EXTENSIONS.contains(&"txt"));
     }
 

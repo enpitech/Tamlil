@@ -20,7 +20,7 @@ use super::audio_processing::{audio_to_mono, resample, resample_audio};
 use super::ffmpeg::find_ffmpeg_path;
 
 /// Extensions requiring ffmpeg pre-conversion (Symphonia lacks these demuxers/codecs)
-const FFMPEG_ONLY_EXTENSIONS: &[&str] = &["mkv", "webm", "wma"];
+const FFMPEG_ONLY_EXTENSIONS: &[&str] = &["mkv", "webm", "wma", "mov", "avi", "wmv", "mpg", "mpeg", "3gp"];
 
 /// Progress callback for long-running operations
 /// Returns current progress (0-100) and a message
@@ -855,6 +855,9 @@ mod tests {
         assert!(needs_ffmpeg_conversion(Path::new("meeting.MKV")));
         assert!(needs_ffmpeg_conversion(Path::new("audio.WMA")));
         assert!(needs_ffmpeg_conversion(Path::new("audio.WebM")));
+        assert!(needs_ffmpeg_conversion(Path::new("clip.mov")));
+        assert!(needs_ffmpeg_conversion(Path::new("clip.avi")));
+        assert!(!needs_ffmpeg_conversion(Path::new("clip.m4v")));
         // Symphonia-native formats should NOT need ffmpeg
         assert!(!needs_ffmpeg_conversion(Path::new("audio.mp4")));
         assert!(!needs_ffmpeg_conversion(Path::new("audio.wav")));

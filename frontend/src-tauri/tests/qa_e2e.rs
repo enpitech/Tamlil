@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use app_lib::audio::vad::ContinuousVadProcessor;
 use app_lib::audio::RecordingDeviceType as DeviceType;
-use app_lib::speaker_id::{SpeakerEngine, SpeakerTracker};
+use app_lib::speaker_id::{FileSpeakers, SpeakerEngine, SpeakerTracker};
 use app_lib::whisper_engine::{LanguageIdentifier, ModelStatus, WhisperEngine};
 
 const HEBREW_MODEL: &str = "ivrit-large-v3-turbo";
@@ -445,6 +445,59 @@ async fn qa_speaker_identification() {
     assert!(tracker.speaker_count() <= 8, "too many speakers: {}", tracker.speaker_count());
     assert!(crossed.is_empty(), "female and male voices share labels: {:?}", crossed);
     assert_eq!(you, mic_total, "mic-is-me must label every mic segment You");
+}
+
+/// Importing a file: the same VAD segmentation the import runs, then file-based
+/// speaker labelling (own tracker, nobody is "You"). Ground truth per segment is
+/// the clip under its midpoint, so a label is wrong when it is shared across genders.
+#[tokio::test]
+#[ignore]
+async fn qa_import_speaker_labels() {
+    let clips = load_clips();
+    let model = env_path("TAMLIL_QA_SPEAKER_MODEL").expect("TAMLIL_QA_SPEAKER_MODEL not set");
+    let engine = std::sync::Arc::new(SpeakerEngine::load(&model).expect("speaker model"));
+    let speakers = pick_two_speakers(&clips, 5);
+    assert!(speakers.len() >= 4, "need female and male clips");
+    let (audio, spans) = build_meeting(&speakers);
+    let segments = vad_segments(&audio);
+
+    let mut file_speakers = FileSpeakers::with_engine(engine);
+    let t = Instant::now();
+    let mut by_label: HashMap<String, (usize, usize)> = HashMap::new(); // label -> (female segs, male segs)
+    let mut unlabelled = 0;
+    let mut lines = Vec::new();
+    for (i, seg) in segments.iter().enumerate() {
+        let mid = ((seg.start_timestamp_ms / 1000.0) * SAMPLE_RATE as f64) as usize + seg.samples.len() / 2;
+        let Some(&(_, _, clip_idx)) = spans.iter().find(|(s, e, _)| *s <= mid && mid < *e) else { continue };
+        let gender = speakers[clip_idx].gender.as_str();
+        match file_speakers.label(&seg.samples) {
+            Some(label) => {
+                let entry = by_label.entry(label.clone()).or_default();
+                if gender == "FEMALE" { entry.0 += 1 } else { entry.1 += 1 }
+                lines.push(format!("| {} | {:.1} | {:.1} | {} | {} |", i, seg.start_timestamp_ms / 1000.0, seg.samples.len() as f32 / SAMPLE_RATE as f32, gender, label));
+            }
+            None => unlabelled += 1,
+        }
+    }
+    let compute = t.elapsed().as_secs_f32();
+    let labelled: usize = by_label.values().map(|(f, m)| f + m).sum();
+    // A label belongs to the gender it mostly carries; the minority is a confusion.
+    let confused: usize = by_label.values().map(|(f, m)| (*f).min(*m)).sum();
+    let you = by_label.contains_key("You");
+    let mut summary: Vec<String> = by_label.iter().map(|(l, (f, m))| format!("- {}: {} female, {} male segments", l, f, m)).collect();
+    summary.sort();
+    report(&format!(
+        "## Import: speaker labels on a two-speaker file\n\n\
+         {} VAD segments, {} labelled, {} too short. **{} labels** for 2 speakers, **{} segments ({:.0}%) on a label mostly used by the other voice**. \
+         Labelling took {:.1} s ({:.0} ms per segment).\n{}\n\n| seg | start | s | truth | label |\n|---|---|---|---|---|\n{}",
+        segments.len(), labelled, unlabelled, by_label.len(), confused, 100.0 * confused as f32 / labelled.max(1) as f32,
+        compute, 1000.0 * compute / labelled.max(1) as f32, summary.join("\n"), lines.join("\n")
+    ));
+    assert!(!you, "a file has no microphone: nobody may be labelled You");
+    assert!(by_label.len() >= 2, "both voices must be told apart");
+    assert!(by_label.len() <= 8, "too many speakers: {}", by_label.len());
+    assert!(labelled >= segments.len() * 7 / 10, "too few segments labelled: {}/{}", labelled, segments.len());
+    assert!(confused * 10 <= labelled, "{} of {} segments on the wrong voice", confused, labelled);
 }
 
 /// Dump whole-clip speaker embeddings as JSON for cross-checking the Rust

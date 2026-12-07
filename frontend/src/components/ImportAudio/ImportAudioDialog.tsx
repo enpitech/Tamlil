@@ -260,7 +260,7 @@ export function ImportAudioDialog({
               ? progress?.message || 'Processing audio...'
               : error
               ? 'An error occurred during import'
-              : 'Import an audio file to create a new meeting with transcripts'}
+              : 'Import an audio or video recording to create a new meeting with transcripts'}
           </DialogDescription>
         </DialogHeader>
 
@@ -317,11 +317,11 @@ export function ImportAudioDialog({
                     ) : (
                       <>
                         <Upload className="h-4 w-4 mr-2" />
-                        Select Audio File
+                        Select Audio or Video File
                       </>
                     )}
                   </Button>
-                  <p className="text-sm text-gray-500 mt-2">MP4, WAV, MP3, FLAC, OGG, MKV, WebM, WMA</p>
+                  <p className="text-sm text-gray-500 mt-2">Audio: WAV, MP3, M4A, FLAC, OGG, WMA · Video: MP4, MOV, MKV, WebM, AVI (audio track is used)</p>
                 </div>
               )}
 

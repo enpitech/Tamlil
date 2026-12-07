@@ -258,6 +258,53 @@ pub fn identify(audio_16k: &[f32], device: DeviceType) -> Option<SpeakerLabel> {
     Some(tracker.assign(&embedding, device, seconds))
 }
 
+/// Speaker labelling for a file (import, retranscription). Keeps its own tracker
+/// so a live recording is never disturbed, and never guesses "You": a file has no
+/// microphone channel, so every voice is numbered unless a remembered voice marked
+/// as the user matches. `None` when the feature is off or the model is missing.
+pub struct FileSpeakers {
+    engine: Arc<SpeakerEngine>,
+    tracker: SpeakerTracker,
+}
+
+impl FileSpeakers {
+    pub fn new() -> Option<Self> {
+        if !is_active() {
+            return None;
+        }
+        match engine() {
+            Ok(engine) => Some(Self::with_engine(engine)),
+            Err(e) => {
+                log::warn!("Speaker identification unavailable for this file: {}", e);
+                None
+            }
+        }
+    }
+
+    /// For tests and tools that load the model themselves.
+    pub fn with_engine(engine: Arc<SpeakerEngine>) -> Self {
+        Self { engine, tracker: SpeakerTracker::with_mic_guess(false) }
+    }
+
+    /// Label one 16 kHz mono segment; `None` when it is too short or unusable.
+    pub fn label(&mut self, audio_16k: &[f32]) -> Option<String> {
+        let embedding = match self.engine.embed(audio_16k) {
+            Ok(Some(e)) => e,
+            Ok(None) => return None,
+            Err(e) => {
+                log::warn!("Speaker embedding failed: {}", e);
+                return None;
+            }
+        };
+        let seconds = audio_16k.len() as f32 / fbank::SAMPLE_RATE as f32;
+        Some(self.tracker.assign(&embedding, DeviceType::System, seconds).label)
+    }
+
+    pub fn speaker_count(&self) -> usize {
+        self.tracker.speaker_count()
+    }
+}
+
 // ============================================================================
 // Embedding model
 // ============================================================================
