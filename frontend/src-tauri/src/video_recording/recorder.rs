@@ -758,6 +758,58 @@ mod tests {
         assert!(info.contains("640x360"), "half of 1280x720 expected: {}", info);
     }
 
+    /// Windows: list displays and windows through PowerShell, record the first
+    /// display and a Notepad window for a moment (ddagrab, falling back to
+    /// gdigrab; hardware encoders, falling back to x264). Runs on the Windows
+    /// CI runner, which is a real Windows desktop.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_lists_and_records_display_and_window() {
+        let _guard = TEST_SOURCE_LOCK.lock().unwrap();
+        std::env::remove_var("TAMLIL_VIDEO_TEST_SOURCE");
+        let Some(ffmpeg) = crate::audio::ffmpeg::find_ffmpeg_path() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        assert!(supported());
+        let mut notepad = Command::new("notepad.exe").spawn().ok();
+        std::thread::sleep(Duration::from_millis(2500));
+
+        let sources = list_sources().expect("list sources");
+        eprintln!("sources: {:#?}", sources);
+        let display = sources.iter().find(|s| s.kind == "display").expect("a display is listed");
+        let mut settings = VideoSettings::default();
+        settings.fps = 10;
+        settings.scale = "half".into();
+        let dir = tempfile::tempdir().unwrap();
+        let rec = ScreenRecorder::start(dir.path(), &display.id, settings.clone()).expect("start display capture");
+        std::thread::sleep(Duration::from_millis(2000));
+        let out = rec.finish(None).expect("finish display capture");
+        let info = probe(&ffmpeg, &out);
+        eprintln!("display capture ({:?}):\n{}", PREFERRED.lock().unwrap().clone(), info);
+        assert!(info.contains("Video: h264") || info.contains("Video: hevc"), "{}", info);
+
+        let notepad_window = sources
+            .iter()
+            .find(|s| s.kind == "window" && s.app.as_deref().map(|a| a.eq_ignore_ascii_case("notepad")).unwrap_or(false));
+        match notepad_window {
+            Some(window) => {
+                let dir2 = tempfile::tempdir().unwrap();
+                let rec = ScreenRecorder::start(dir2.path(), &window.id, settings).expect("start window capture");
+                std::thread::sleep(Duration::from_millis(2000));
+                let out = rec.finish(None).expect("finish window capture");
+                let info = probe(&ffmpeg, &out);
+                eprintln!("window capture of {:?}:\n{}", window.name, info);
+                assert!(info.contains("Video: h264") || info.contains("Video: hevc"), "{}", info);
+            }
+            None => eprintln!("WARNING: no Notepad window listed (no interactive desktop?); window capture not exercised"),
+        }
+        if let Some(mut n) = notepad.take() {
+            let _ = n.kill();
+            let _ = n.wait();
+        }
+    }
+
     /// Linux: list the X display and a window of our own, record each for a
     /// moment through x11grab. Runs under Xvfb in CI; skipped without DISPLAY.
     #[cfg(target_os = "linux")]

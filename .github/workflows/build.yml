@@ -693,6 +693,18 @@ jobs:
           releaseId: ${{ inputs.release-id }}
           args: ${{ inputs.build-args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }}
 
+      # The Windows runner is a real Windows desktop: list displays and windows,
+      # record the desktop and a Notepad window through the bundled ffmpeg.
+      - name: Screen recording smoke test (Windows)
+        if: ${{ contains(inputs.platform, 'windows') && inputs.release-id == '' }}
+        shell: pwsh
+        run: |
+          $bin = Join-Path $PWD 'frontend\src-tauri\binaries'
+          Copy-Item (Join-Path $bin 'ffmpeg-x86_64-pc-windows-msvc.exe') (Join-Path $bin 'ffmpeg.exe') -Force
+          $env:PATH = "$bin;$env:PATH"
+          cargo test -p tamlil --release --lib ${{ steps.build-features.outputs.features }} video_recording -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload artifacts (macOS)
         if: inputs.upload-artifacts && contains(inputs.platform, 'macos')
         uses: actions/upload-artifact@v4
