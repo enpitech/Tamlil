@@ -55,7 +55,7 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-          key: qa-${{ matrix.os }}
+          key: qa-${{ matrix.os }}-v2
 
       - name: Placeholder sidecar binary for the Tauri build script
         run: |
@@ -168,7 +168,7 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "llama-helper -> target"
-          key: qa-llama-helper
+          key: qa-llama-helper-v2
       - name: Build llama-helper
         working-directory: llama-helper
         run: cargo build --release
