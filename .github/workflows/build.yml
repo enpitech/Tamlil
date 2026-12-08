@@ -479,12 +479,32 @@ jobs:
         if: ${{ inputs.target != '' && !contains(inputs.target, 'unknown-linux-gnu') && !contains(inputs.target, 'pc-windows-msvc') }}
         run: rustup target add ${{ inputs.target }}
 
+      # macOS ties Screen Recording and microphone grants to the app's code
+      # signature. Ad-hoc signed builds all differ, so every update would ask
+      # again. Continuous builds therefore sign with the certificate in the
+      # APPLE_CERTIFICATE secret whenever it exists (a Developer ID or a
+      # self-signed code-signing certificate; see docs/RELEASING.md), without
+      # notarisation. Releases (sign-binaries) sign and notarise as before.
+      - name: Decide whether to sign the macOS build
+        if: contains(inputs.platform, 'macos')
+        shell: bash
+        env:
+          HAS_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+        run: |
+          if [[ "${{ inputs.sign-binaries }}" == "true" || "$HAS_CERT" == "true" ]]; then
+            echo "SIGN_MAC=true" >> "$GITHUB_ENV"
+            echo "Signing the macOS build with the APPLE_CERTIFICATE secret"
+          else
+            echo "SIGN_MAC=false" >> "$GITHUB_ENV"
+            echo "::warning::No APPLE_CERTIFICATE secret: the macOS build is ad-hoc signed, so macOS asks for screen-recording permission again after every update."
+          fi
+
       - name: Import Apple Developer Certificate
-        if: contains(inputs.platform, 'macos') && inputs.sign-binaries
+        if: contains(inputs.platform, 'macos') && env.SIGN_MAC == 'true'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD || 'build-keychain' }}
         run: |
           echo $APPLE_CERTIFICATE | base64 --decode > certificate.p12
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
@@ -496,10 +516,19 @@ jobs:
           security find-identity -v -p codesigning build.keychain
 
       - name: Verify certificate
-        if: contains(inputs.platform, 'macos') && inputs.sign-binaries
+        if: contains(inputs.platform, 'macos') && env.SIGN_MAC == 'true'
         run: |
-          CERT_INFO=$(security find-identity -v -p codesigning build.keychain | grep "Developer ID Application")
+          IDENTITIES=$(security find-identity -v -p codesigning build.keychain)
+          # A Developer ID when there is one, otherwise the first signing identity (self-signed certificates)
+          CERT_INFO=$(echo "$IDENTITIES" | grep "Developer ID Application" | head -n1 || true)
+          if [[ -z "$CERT_INFO" ]]; then
+            CERT_INFO=$(echo "$IDENTITIES" | grep -E '^\s*[0-9]+\)' | head -n1 || true)
+          fi
           CERT_ID=$(echo "$CERT_INFO" | awk -F'"' '{print $2}')
+          if [[ -z "$CERT_ID" ]]; then
+            echo "::error::The APPLE_CERTIFICATE secret holds no code-signing identity"
+            exit 1
+          fi
           echo "CERT_ID=$CERT_ID" >> $GITHUB_ENV
           echo "Certificate imported: $CERT_ID"
 
@@ -657,7 +686,7 @@ jobs:
         working-directory: frontend
         env:
           # "-" = ad-hoc codesign, so unsigned CI builds still bundle on macOS
-          APPLE_SIGNING_IDENTITY: ${{ inputs.sign-binaries && env.CERT_ID || '-' }}
+          APPLE_SIGNING_IDENTITY: ${{ env.CERT_ID || '-' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY || env.CI_TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
@@ -682,7 +711,7 @@ jobs:
           APPLE_TEAM_ID: ${{ inputs.sign-binaries && secrets.APPLE_TEAM_ID || '' }}
           APPLE_CERTIFICATE: ${{ inputs.sign-binaries && secrets.APPLE_CERTIFICATE || '' }}
           APPLE_CERTIFICATE_PASSWORD: ${{ inputs.sign-binaries && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_SIGNING_IDENTITY: ${{ inputs.sign-binaries && env.CERT_ID || '-' }}
+          APPLE_SIGNING_IDENTITY: ${{ env.CERT_ID || '-' }}
           # Tauri updater signing (ALWAYS enabled for .sig files)
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY || env.CI_TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}

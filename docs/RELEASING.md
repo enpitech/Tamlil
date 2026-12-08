@@ -16,6 +16,15 @@ Continuous builds carry the CI run number as a numeric pre-release suffix (`0.5.
 
 This only works when the bundles are signed with the real updater key: `latest.json` is written only when the `TAURI_SIGNING_PRIVATE_KEY` secret is set (the step warns otherwise, and the release notes say auto-update is off). Linux AppImages are rebuilt after bundling, so they are not in the manifest yet; macOS and Windows are.
 
+### macOS permissions survive updates only with a stable signature
+
+macOS ties the Screen Recording and microphone grants to the app's code signature. Ad-hoc signed builds (the default when no certificate is configured) all differ, so after every update macOS shows the permission prompt again even though Tamlil is already switched on in System Settings (remove the entry with "−" and allow again, or run `tccutil reset ScreenCapture com.enpitech.tamlil`). To stop that, continuous builds sign with the certificate in the `APPLE_CERTIFICATE` secret whenever it exists:
+
+- **Developer ID Application** certificate (paid Apple Developer account): also what releases need for notarisation.
+- **Self-signed certificate**, free: on a Mac, Keychain Access → Certificate Assistant → Create a Certificate…, name e.g. `Tamlil`, Identity Type *Self Signed Root*, Certificate Type *Code Signing*. Then in Keychain Access select the certificate (with its private key), File → Export Items… as `.p12` with a password. Gatekeeper still needs right-click → Open on first launch, but the signature is the same on every build, so permissions stick.
+
+Secrets: `APPLE_CERTIFICATE` = `base64 -i tamlil.p12 | pbcopy` (one line), `APPLE_CERTIFICATE_PASSWORD` = the export password, `KEYCHAIN_PASSWORD` = any string. Continuous builds then sign (no notarisation); the first signed build asks for the permissions one last time.
+
 If the private key for the public key in `tauri.conf.json` is lost: run `pnpm tauri signer generate -w ~/.tauri/tamlil.key` locally, put the new public key in `plugins.updater.pubkey`, store the private key as the secret, and tell users of earlier builds to reinstall once.
 
 ## Versioned releases
