@@ -565,7 +565,7 @@ const IVRIT_WHISPER_MODELS: &[(&str, &str, &str, &str, u64, &str)] = &[
         "ggml-ivrit-large-v3-turbo.bin",
         "https://huggingface.co/ivrit-ai/whisper-large-v3-turbo-ggml/resolve/main/ggml-model.bin",
         1549,
-        "Hebrew fine-tune of Whisper large-v3-turbo by ivrit.ai. Best choice for Hebrew and mixed Hebrew/English meetings.",
+        "Hebrew fine-tune of Whisper large-v3-turbo by ivrit.ai: the most accurate open Hebrew model on conversational audio (7.1% WER on ivrit.ai's WhatsApp set, 5.3% on read speech). Best choice when accuracy matters more than speed.",
     ),
     (
         "ivrit-large-v3",
@@ -573,7 +573,7 @@ const IVRIT_WHISPER_MODELS: &[(&str, &str, &str, &str, u64, &str)] = &[
         "ggml-ivrit-large-v3.bin",
         "https://huggingface.co/ivrit-ai/whisper-large-v3-ggml/resolve/main/ggml-model.bin",
         2952,
-        "Hebrew fine-tune of Whisper large-v3 by ivrit.ai. Highest Hebrew accuracy, slower than turbo.",
+        "Hebrew fine-tune of the full Whisper large-v3 by ivrit.ai: same training data as Turbo with one post-training epoch instead of two, twice the size and slower. ivrit.ai publishes no numbers showing it ahead of Turbo.",
     ),
     (
         "ivrit-large-v3-turbo-q4",
@@ -589,7 +589,7 @@ const IVRIT_WHISPER_MODELS: &[(&str, &str, &str, &str, u64, &str)] = &[
         "ggml-ivrit-v2-d4.bin",
         "https://huggingface.co/ivrit-ai/whisper-v2-d4-ggml/resolve/main/ggml-ivrit-v2-d4.bin",
         2951,
-        "Experimental: ivrit.ai's earlier Hebrew model on Whisper large-v2. Large and slow; kept for comparison.",
+        "Experimental: ivrit.ai's 2024 Hebrew model on Whisper large-v2, superseded by the large-v3 models. Large and slow; kept for comparison.",
     ),
 ];
 
