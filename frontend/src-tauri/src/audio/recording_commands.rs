@@ -99,16 +99,39 @@ fn finalize_recording_start() {
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
 }
 
-/// Tamlil: a system device was selected but nothing audible has arrived from it after
-/// this long. On macOS this is what a stale Screen Recording permission looks like
-/// (the stream opens, no samples come), and nothing else would tell the user.
+/// Tamlil: another app has been playing sound this long, yet nothing audible has
+/// arrived from the selected system device. On macOS this is what a stale system-audio
+/// permission looks like (the stream opens, only zeros come), and nothing else would
+/// tell the user. A quiet start of a meeting is not a problem and is not reported.
 const SYSTEM_AUDIO_SILENCE_GRACE_SECS: u64 = 15;
+
+/// Whether another app is playing sound. Where the system cannot tell, `true`: the
+/// watch then goes by elapsed time alone.
+fn another_app_is_playing() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let own = std::process::id() as i32;
+        cidre::core_audio::System::processes().map_or(true, |processes| {
+            processes
+                .iter()
+                .any(|p| p.is_running_output().unwrap_or(false) && p.pid().is_ok_and(|pid| pid as i32 != own))
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
 
 fn spawn_system_audio_watch<R: Runtime>(app: AppHandle<R>, session: Arc<super::RecordingState>) {
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(SYSTEM_AUDIO_SILENCE_GRACE_SECS)).await;
-        if !session.is_recording() || session.system_signal_seen() {
-            return;
+        let mut unheard_secs = 0;
+        while unheard_secs < SYSTEM_AUDIO_SILENCE_GRACE_SECS {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if !session.is_recording() || session.system_signal_seen() {
+                return;
+            }
+            unheard_secs = if !session.is_paused() && another_app_is_playing() { unheard_secs + 1 } else { 0 };
         }
         let Some(device) = session.get_system_device() else { return };
         let hint = if cfg!(target_os = "macos") {
@@ -117,7 +140,7 @@ fn spawn_system_audio_watch<R: Runtime>(app: AppHandle<R>, session: Arc<super::R
             "Check that the selected system audio device is the one the meeting plays through."
         };
         let message = format!(
-            "Nothing has come through from \"{}\" for {} seconds: the other side of the call is not being recorded or transcribed. {}",
+            "Sound is playing, but nothing has come through from \"{}\" for {} seconds: the other side of the call is not being recorded or transcribed. {}",
             device.name, SYSTEM_AUDIO_SILENCE_GRACE_SECS, hint
         );
         warn!("🔇 {}", message);

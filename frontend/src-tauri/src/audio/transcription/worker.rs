@@ -260,7 +260,9 @@ pub fn start_transcription_task<R: Runtime>(
                                     info!("🔍 Worker {} transcription result: text='{}', confidence={}, partial={}",
                 worker_id, transcript, confidence_str, is_partial);
 
-                                    if should_emit_transcript(&transcript) {
+                                    if should_emit_transcript(&transcript)
+                                        && !crate::audio::invented_lines::is_invented(&transcript, confidence_opt, chunk_duration)
+                                    {
                                         // Who said it (only for chunks that produced text)
                                         let speaker = speaker_audio
                                             .as_ref()

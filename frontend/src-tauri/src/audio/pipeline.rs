@@ -11,7 +11,7 @@ use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolat
 use super::devices::AudioDevice;
 use super::recording_state::{AudioChunk, AudioError, RecordingState, DeviceType};
 use super::audio_processing::{audio_to_mono, LoudnessNormalizer, NoiseSuppressionProcessor, HighPassFilter};
-// Speech detection lives in split_streams (one detector per stream)
+// Speech detection lives in mixed_stream (one detector on the mix)
 
 /// How long a silence must last before the VAD closes a speech segment, and
 /// therefore how long the audio clips handed to the ASR engine are.
@@ -694,8 +694,8 @@ pub struct AudioPipeline {
     receiver: mpsc::UnboundedReceiver<AudioChunk>,
     transcription_sender: mpsc::UnboundedSender<AudioChunk>,
     state: Arc<RecordingState>,
-    /// Tamlil: speech detection per stream (microphone / system) with echo muting
-    streams: super::split_streams::StreamSplitter,
+    /// Tamlil: speech detection on the mix, segments tagged with the louder side
+    stream: super::mixed_stream::MixedStream,
     sample_rate: u32,
     chunk_id_counter: u64,
     // Performance optimization: reduce logging frequency
@@ -758,9 +758,9 @@ impl AudioPipeline {
         // indefinitely and withheld live transcript emission, so live and batch
         // deliberately diverge. Bounded live segments under continuous speech
         // are tracked in #756.
-        let streams = super::split_streams::StreamSplitter::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
+        let stream = super::mixed_stream::MixedStream::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
         info!(
-            "VAD-driven pipeline: microphone and system segments dispatched per speech burst (redemption_time={}ms)",
+            "VAD-driven pipeline: segments dispatched per speech burst (redemption_time={}ms)",
             VAD_REDEMPTION_TIME_MS
         );
 
@@ -775,7 +775,7 @@ impl AudioPipeline {
             receiver,
             transcription_sender,
             state,
-            streams,
+            stream,
             sample_rate,
             chunk_id_counter: 0,
             // Performance optimization: reduce logging frequency
@@ -865,9 +865,9 @@ impl AudioPipeline {
                             // Previous 2x gain was causing excessive limiting/distortion
                             let mixed_with_gain = mixed_clean;
 
-                            // STEP 3: Speech detection per stream; each segment goes to the
-                            // engine on its own, tagged with the side it came from
-                            match self.streams.process(&mic_window, &sys_window) {
+                            // STEP 3: Speech detection on the mix; each segment goes to the
+                            // engine tagged with the side that dominated it
+                            match self.stream.process(&mixed_with_gain, &mic_window, &sys_window) {
                                 Ok(speech_segments) => {
                                     for (segment, source) in speech_segments {
                                         let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
@@ -903,8 +903,8 @@ impl AudioPipeline {
                                 }
                             }
                             if let Some(collector) = self.double_pass.as_mut() {
-                                collector.push_audio(&self.streams.last_mic, &self.streams.last_sys);
-                                collector.tick(self.streams.in_speech());
+                                collector.push_audio(&self.stream.last_mix);
+                                collector.tick(self.stream.in_speech());
                             }
 
                             // STEP 4: Send mixed audio for recording (WAV file)
@@ -945,8 +945,8 @@ impl AudioPipeline {
     fn flush_remaining_audio(&mut self) -> Result<()> {
         info!("Flushing remaining audio from pipeline (processed {} chunks)", self.processed_chunks);
 
-        // Flush any remaining audio from both detectors and send segments to transcription
-        match self.streams.flush() {
+        // Flush any remaining audio from the detector and send segments to transcription
+        match self.stream.flush() {
             Ok(final_segments) => {
                 for (segment, source) in final_segments {
                     let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
@@ -1140,7 +1140,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod split_stream_tests {
+mod mixed_stream_tests {
     use super::*;
     use super::super::recording_state::DeviceType;
 
@@ -1170,7 +1170,7 @@ mod split_stream_tests {
     /// The whole pipeline: raw microphone and system chunks in, tagged speech
     /// segments out. The remote side (system audio) must be transcribed.
     #[tokio::test]
-    async fn system_audio_reaches_transcription_on_its_own_stream() {
+    async fn both_sides_reach_transcription_tagged_with_their_source() {
         if crate::ensure_onnx_runtime_available().is_err() {
             eprintln!("onnx runtime unavailable; skipping");
             return;

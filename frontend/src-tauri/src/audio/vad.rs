@@ -39,6 +39,10 @@ pub struct ContinuousVadProcessor {
     speech_start_sample: usize,
     // State tracking for smart logging
     last_logged_state: bool,
+    /// Tamlil: longest speech held back, in samples (`None`: until the speaker pauses)
+    max_speech: Option<usize>,
+    /// Tamlil: open speech before this sample was already delivered by a forced cut
+    delivered_until: usize,
 }
 
 impl ContinuousVadProcessor {
@@ -93,7 +97,47 @@ impl ContinuousVadProcessor {
             speech_start_sample: 0,
             // Initialize state tracking
             last_logged_state: false,
+            max_speech: None,
+            delivered_until: 0,
         })
+    }
+
+    /// Tamlil: deliver speech that goes on for `ms` without waiting for a pause.
+    pub fn with_max_speech_ms(mut self, ms: u32) -> Self {
+        self.max_speech = Some(ms as usize * VAD_SAMPLE_RATE as usize / 1000);
+        self
+    }
+
+    /// Tamlil: when open speech reaches the limit, deliver it up to the quietest
+    /// 100 ms in its last third. The session keeps running; what was delivered is
+    /// left out when the speech finally ends.
+    fn cut_long_speech(&mut self) {
+        const QUIET: usize = VAD_SAMPLE_RATE as usize / 10;
+        let Some(max) = self.max_speech else { return };
+        if !self.in_speech {
+            return;
+        }
+        let from = self.delivered_until.max(self.speech_start_sample);
+        let speech = self.session.get_current_speech();
+        let Some(open) = speech.get(from - self.speech_start_sample..) else { return };
+        if open.len() < max {
+            return;
+        }
+        let energy = |i: usize| open[i..i + QUIET].iter().map(|s| s * s).sum::<f32>();
+        let cut = (max * 2 / 3..=open.len() - QUIET)
+            .step_by(QUIET / 10)
+            .min_by(|a, b| energy(*a).total_cmp(&energy(*b)))
+            .map_or(open.len(), |i| i + QUIET / 2);
+        let to_ms = |sample: usize| sample as f64 * 1000.0 / VAD_SAMPLE_RATE as f64;
+        let segment = SpeechSegment {
+            samples: open[..cut].to_vec(),
+            start_timestamp_ms: to_ms(from),
+            end_timestamp_ms: to_ms(from + cut),
+            confidence: 0.9,
+        };
+        info!("VAD: Speech without a pause, delivered {:.1}ms", segment.end_timestamp_ms - segment.start_timestamp_ms);
+        self.delivered_until = from + cut;
+        self.speech_segments.push_back(segment);
     }
 
     /// Process incoming audio samples and return any complete speech segments
@@ -223,9 +267,10 @@ impl ContinuousVadProcessor {
                     real_sample_count
                 ));
             }
-            let samples = active_speech[..real_sample_count].to_vec();
-            let start_ms =
-                (self.speech_start_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
+            // Tamlil: leave out what a forced cut already delivered
+            let start_sample = self.delivered_until.clamp(self.speech_start_sample, real_end_sample);
+            let samples = active_speech[start_sample - self.speech_start_sample..real_sample_count].to_vec();
+            let start_ms = (start_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
             let end_ms = (real_end_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
 
             debug!("VAD flush: Force-ending speech - start={}ms, end={}ms, duration={}ms, samples={}",
@@ -305,10 +350,15 @@ impl ContinuousVadProcessor {
                         self.current_speech.clone()
                     };
 
+                    // Tamlil: leave out what a forced cut already delivered
+                    let delivered_ms = self.delivered_until as f64 * 1000.0 / VAD_SAMPLE_RATE as f64;
+                    let skip = self.delivered_until.saturating_sub(start_timestamp_ms * VAD_SAMPLE_RATE as usize / 1000);
+                    let speech_samples = speech_samples.get(skip..).unwrap_or_default().to_vec();
+
                     if !speech_samples.is_empty() {
                         let segment = SpeechSegment {
                             samples: speech_samples,
-                            start_timestamp_ms: start_timestamp_ms as f64,
+                            start_timestamp_ms: (start_timestamp_ms as f64).max(delivered_ms),
                             end_timestamp_ms: end_timestamp_ms as f64,
                             confidence: 0.9, // VAD confidence
                         };
@@ -330,6 +380,7 @@ impl ContinuousVadProcessor {
         }
 
         self.processed_samples += chunk.len();
+        self.cut_long_speech();
         Ok(())
     }
 }

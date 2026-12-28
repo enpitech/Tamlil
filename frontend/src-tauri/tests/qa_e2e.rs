@@ -577,3 +577,63 @@ async fn qa_zipformer_per_clip() {
     ));
     assert!(overall < 0.5, "Zipformer WER {:.1}% is unusable", overall * 100.0);
 }
+
+/// A saved recording through the live path: the mix in 600 ms windows, speech
+/// detection with the length limit, whisper with the live settings, the filter for
+/// invented lines. `TAMLIL_QA_RECORDING` is 48 kHz mono f32le
+/// (`ffmpeg -i audio.mp4 -ac 1 -ar 48000 -f f32le out.f32`).
+#[tokio::test]
+#[ignore]
+async fn qa_recording_live_path() {
+    use app_lib::audio::{invented_lines::is_invented, mixed_stream::MixedStream};
+    let path = env_path("TAMLIL_QA_RECORDING").expect("TAMLIL_QA_RECORDING");
+    let audio: Vec<f32> = fs::read(path)
+        .expect("recording")
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).clamp(-1.0, 1.0))
+        .collect();
+    let mut stream = MixedStream::new(48_000, 500).expect("stream");
+    let mut segments = Vec::new();
+    let mut held_back = 0.0f64;
+    let mut heard = 0usize;
+    for window in audio.chunks(28_800) {
+        heard += window.len();
+        let now_ms = heard as f64 / 48.0;
+        for (segment, _) in stream.process(window, window, window).expect("process") {
+            held_back = held_back.max(now_ms - segment.start_timestamp_ms);
+            segments.push(segment);
+        }
+    }
+    segments.extend(stream.flush().expect("flush").into_iter().map(|(s, _)| s));
+
+    let model = std::env::var("TAMLIL_QA_RECORDING_MODEL").unwrap_or_else(|_| HEBREW_MODEL.to_string());
+    let engine = whisper_with(&model).await;
+    let mut out = String::new();
+    let (mut spent, mut invented, mut words) = (0.0f32, 0usize, 0usize);
+    for s in &segments {
+        let seconds = (s.end_timestamp_ms - s.start_timestamp_ms) / 1000.0;
+        let started = Instant::now();
+        let (text, confidence, _) = engine
+            .transcribe_audio_with_confidence(s.samples.clone(), Some("he".to_string()))
+            .await
+            .expect("transcribe");
+        spent += started.elapsed().as_secs_f32();
+        let dropped = is_invented(&text, Some(confidence), seconds);
+        invented += dropped as usize;
+        words += if dropped { 0 } else { text.split_whitespace().count() };
+        out += &format!(
+            "{:6.1}-{:6.1} ({:4.1}s) {:.2}{} {}\n",
+            s.start_timestamp_ms / 1000.0,
+            s.end_timestamp_ms / 1000.0,
+            seconds,
+            confidence,
+            if dropped { " DROPPED" } else { "" },
+            text.trim()
+        );
+    }
+    report(&format!(
+        "\n## Recording, live path ({model})\n\n{} segments, {} words, {} invented; text held back at most {:.1}s; {:.1}s of compute for {:.0}s of audio\n\n{}",
+        segments.len(), words, invented, held_back / 1000.0, spent, audio.len() as f32 / 48_000.0, out
+    ));
+    assert!(held_back < 17_000.0, "live text held back {:.1}s", held_back / 1000.0);
+}
