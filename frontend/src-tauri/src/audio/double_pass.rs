@@ -295,6 +295,8 @@ static PENDING_COLLECTOR: Mutex<Option<Collector>> = Mutex::new(None);
 static LIVE_ENGINE: Mutex<Option<TranscriptionEngine>> = Mutex::new(None);
 /// Live chunks queued but not yet transcribed; the second pass waits for zero.
 static LIVE_BACKLOG: AtomicI64 = AtomicI64::new(0);
+/// The live worker is gone (stop sequence): nothing left to yield to, whatever the counter says.
+static LIVE_FINISHED: AtomicBool = AtomicBool::new(false);
 
 fn clone_engine(e: &TranscriptionEngine) -> TranscriptionEngine {
     match e {
@@ -324,6 +326,7 @@ pub fn live_done() {
 pub fn prepare<R: Runtime>(app: &AppHandle<R>) {
     abort();
     LIVE_BACKLOG.store(0, Ordering::SeqCst);
+    LIVE_FINISHED.store(false, Ordering::SeqCst);
     let settings = load_settings(app);
     if !settings.enabled {
         info!("Double pass: off");
@@ -354,6 +357,7 @@ pub fn is_active() -> bool {
 /// Runs after the live worker finished and before the model is unloaded.
 pub async fn finish<R: Runtime>(app: &AppHandle<R>) {
     PENDING_COLLECTOR.lock().unwrap_or_else(|e| e.into_inner()).take();
+    LIVE_FINISHED.store(true, Ordering::SeqCst);
     let runner = RUNNER.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(Runner { handle, progress }) = runner else { return };
     let started = Instant::now();
@@ -437,7 +441,7 @@ async fn wait_for_live_idle(progress: &Progress) -> bool {
         if progress.cancelled.load(Ordering::SeqCst) {
             return false;
         }
-        if LIVE_BACKLOG.load(Ordering::SeqCst) <= 0 {
+        if LIVE_BACKLOG.load(Ordering::SeqCst) <= 0 || LIVE_FINISHED.load(Ordering::SeqCst) {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
