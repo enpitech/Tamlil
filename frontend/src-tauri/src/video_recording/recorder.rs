@@ -403,6 +403,36 @@ fn hide_console(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// A capture process that exited during its first moment, with what it said.
+#[derive(Debug)]
+struct StartFailure {
+    what: String,
+    status: String,
+    stderr: String,
+}
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} did not start ({}): {}", self.what, self.status, self.stderr.trim())
+    }
+}
+
+impl std::error::Error for StartFailure {}
+
+/// Whether ffmpeg's complaint is about the screen input (so no encoder will help)
+/// rather than about the encoder it was paired with.
+fn input_is_dead(stderr: &str, input_label: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    let encoder_problem = ["encoder", "nvcuda", "nvenc", "amf", "qsv", "libx264"].iter().any(|k| s.contains(k));
+    if encoder_problem {
+        return false;
+    }
+    ["error opening input", "could not find", "can't find", "unknown input format", "no such", "input/output error", "permission denied"]
+        .iter()
+        .any(|k| s.contains(k))
+        || (!input_label.is_empty() && s.contains(&input_label.to_ascii_lowercase()))
+}
+
 /// Spawn and give the process a moment: an input that cannot be opened or an
 /// encoder that cannot initialise fails right away. Polls, so a quick failure
 /// costs only as long as it takes.
@@ -414,7 +444,7 @@ fn spawn_and_check(mut cmd: Command, what: &str) -> Result<Child> {
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             let stderr = child.stderr.take().map(read_all).unwrap_or_default();
-            return Err(anyhow!("{} did not start ({}): {}", what, status, stderr.trim()));
+            return Err(StartFailure { what: what.to_string(), status: status.to_string(), stderr }.into());
         }
         if Instant::now() >= deadline {
             return Ok(child);
@@ -493,8 +523,8 @@ impl ScreenRecorder {
                         }
                         Err(e) => {
                             warn!("{}", e);
-                            let text = e.to_string().to_ascii_lowercase();
-                            if !input_label.is_empty() && text.contains(&input_label) {
+                            let stderr = e.downcast_ref::<StartFailure>().map(|f| f.stderr.clone()).unwrap_or_default();
+                            if input_is_dead(&stderr, &input_label) {
                                 dead_input = Some(input_label.clone());
                             }
                             last_error = Some(e);
@@ -721,6 +751,17 @@ mod tests {
         let hw = encoder_args(&s, "hevc_nvenc", "yuv420p");
         assert!(hw.windows(2).any(|w| w[0] == "-tag:v" && w[1] == "hvc1"));
         assert!(!hw.contains(&"-preset".to_string()));
+    }
+
+    #[test]
+    fn a_failed_encoder_does_not_condemn_the_input() {
+        let nvenc = "[hevc_nvenc @ 0000012e1d1ef540] Cannot load nvcuda.dll\n[vost#0:0/hevc_nvenc @ 0000012e1d1eedc0] [enc:hevc_nvenc @ 0000012e1d1d0340] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.";
+        assert!(!input_is_dead(nvenc, "gdigrab"));
+        assert!(!input_is_dead("[h264_qsv @ 0x1] Error initializing an internal MFX session: unsupported (-3)", "gdigrab"));
+        assert!(input_is_dead("[gdigrab @ 000001] Can't find window 'Notepad', aborting.\n[in#0 @ 000002] Error opening input: Input/output error", "gdigrab"));
+        assert!(input_is_dead("[ddagrab @ 0x1] Failed to create D3D11 device", "ddagrab"));
+        assert!(input_is_dead("Unknown input format: 'ddagrab'", "ddagrab"));
+        assert!(input_is_dead("[x11grab @ 0x1] Cannot open display :1, error 1.", "x11grab"));
     }
 
     #[test]
