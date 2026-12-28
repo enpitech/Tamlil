@@ -576,7 +576,7 @@ pub(crate) async fn transcribe_clip(engine: &TranscriptionEngine, samples: Vec<f
     match engine {
         TranscriptionEngine::Whisper(w) => {
             let language = crate::language_routing::session::whisper_language();
-            let options = crate::whisper_engine::TranscribeOptions { initial_prompt: prompt };
+            let options = crate::whisper_engine::TranscribeOptions { initial_prompt: prompt, best_quality: true };
             let (text, confidence, _) = w.transcribe_audio_with_options(samples, language, options).await?;
             Ok((text, confidence))
         }
@@ -828,6 +828,14 @@ mod tests {
         ctx.remember("תודה תודה תודה תודה תודה תודה תודה תודה תודה", 200.0);
         assert_eq!(ctx.prompt_for(201.0), None);
         assert!(!looks_degenerate("אז מה שאמרתי קודם זה שהתקציב של השנה הבאה צריך להיות מוכן עד סוף החודש"));
+    }
+
+    #[test]
+    fn second_pass_decodes_at_full_quality_on_any_tier() {
+        use crate::whisper_engine::decoding_plan;
+        assert_eq!(decoding_plan(false, 1, 0.4), (1, 0.4));
+        assert_eq!(decoding_plan(true, 1, 0.4), (5, 0.0));
+        assert_eq!(decoding_plan(true, 5, 0.1), (5, 0.0));
     }
 
     #[test]

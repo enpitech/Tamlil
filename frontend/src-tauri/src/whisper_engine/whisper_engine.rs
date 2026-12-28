@@ -13,6 +13,16 @@ use whisper_rs::{WhisperContext, WhisperContextParameters, FullParams, SamplingS
 pub struct TranscribeOptions {
     /// Text whisper is conditioned on before the audio (the previous clip's words).
     pub initial_prompt: Option<String>,
+    /// Decode for accuracy, not for keeping up: the full beam, temperature 0 and the
+    /// whole encoder context whatever the hardware tier (the live path trades these
+    /// for latency on slower machines).
+    pub best_quality: bool,
+}
+
+/// Beam size and temperature for a request: the hardware-adaptive pair, or the
+/// best-quality pair when the caller has no deadline.
+pub fn decoding_plan(best_quality: bool, adaptive_beam: usize, adaptive_temperature: f32) -> (i32, f32) {
+    if best_quality { (5, 0.0) } else { (adaptive_beam as i32, adaptive_temperature) }
 }
 use serde::{Serialize, Deserialize};
 use anyhow::{Result, anyhow};
@@ -632,10 +642,11 @@ impl WhisperEngine {
         // Get adaptive configuration based on hardware
         let hardware_profile = crate::audio::HardwareProfile::detect();
         let adaptive_config = hardware_profile.get_whisper_config();
+        let (beam_size, temperature) = decoding_plan(options.best_quality, adaptive_config.beam_size, adaptive_config.temperature);
 
         // ADAPTIVE parameters - optimized for current hardware
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: adaptive_config.beam_size as i32,
+            beam_size,
             patience: 1.0
         });
 
@@ -671,7 +682,7 @@ impl WhisperEngine {
         // Additional suppression to reduce C library verbosity
         params.set_suppress_blank(true);
         params.set_suppress_non_speech_tokens(true);
-        params.set_temperature(adaptive_config.temperature);
+        params.set_temperature(temperature);
         params.set_max_initial_ts(qa_env_f32("TAMLIL_WHISPER_MAX_INITIAL_TS", 1.0));
         params.set_entropy_thold(2.4);
         params.set_logprob_thold(-1.0);
@@ -693,8 +704,11 @@ impl WhisperEngine {
 
         // Encoder context sized to the chunk (whisper otherwise encodes a padded
         // 30 s window for every chunk, which dominates the cost of short VAD segments).
-        if let Some(ctx_len) = audio_ctx_for(duration_seconds as f32) {
-            params.set_audio_ctx(ctx_len);
+        // A best-quality request keeps the full context the model was trained with.
+        if !options.best_quality {
+            if let Some(ctx_len) = audio_ctx_for(duration_seconds as f32) {
+                params.set_audio_ctx(ctx_len);
+            }
         }
 
         // PERFORMANCE: Suppress verbose C library logs during transcription
