@@ -529,6 +529,11 @@ impl RecordingManager {
         self.recording_saver.replace_range(start, end, lines)
     }
 
+    /// Tamlil: handle on the transcript lines for the stop-time tail pass
+    pub fn transcript_store(&self) -> super::recording_saver::TranscriptStore {
+        self.recording_saver.transcript_store()
+    }
+
     /// Add a transcript chunk to be saved later (legacy method)
     pub fn add_transcript_chunk(&self, text: String) {
         self.recording_saver.add_transcript_chunk(text);

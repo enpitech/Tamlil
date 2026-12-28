@@ -837,7 +837,7 @@ pub async fn stop_recording<R: Runtime>(
     }
 
     // Step 2.5 (Tamlil): the double pass refines the sections still waiting, the tail included
-    crate::audio::double_pass::finish(&app).await;
+    crate::audio::double_pass::finish(&app, manager_for_cleanup.as_ref().map(|m| m.transcript_store())).await;
 
     // Step 3: Now safely unload Whisper model after ALL chunks are processed
     let _ = app.emit(

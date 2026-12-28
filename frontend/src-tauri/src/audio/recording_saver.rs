@@ -51,6 +51,74 @@ pub struct DeviceInfo {
     pub system_audio: Option<String>,
 }
 
+/// Tamlil: a handle on the transcript lines of a recording that stays valid while
+/// the saver itself is being moved through the stop sequence. The double pass
+/// rewrites ranges through it.
+#[derive(Clone)]
+pub struct TranscriptStore {
+    segments: Arc<Mutex<Vec<TranscriptSegment>>>,
+    finalised_ranges: Arc<Mutex<Vec<(f64, f64)>>>,
+    folder: Option<PathBuf>,
+}
+
+impl TranscriptStore {
+    /// The double pass rewrote `[start, end)`: lines starting in it are replaced by
+    /// `lines`, later live lines in it are ignored. Returns how many lines were removed.
+    pub fn replace_range(&self, start: f64, end: f64, lines: Vec<TranscriptSegment>) -> usize {
+        if let Ok(mut ranges) = self.finalised_ranges.lock() {
+            ranges.push((start, end));
+        }
+        let removed = match self.segments.lock() {
+            Ok(mut segments) => {
+                let before = segments.len();
+                segments.retain(|s| !(s.audio_start_time >= start && s.audio_start_time < end));
+                let removed = before - segments.len();
+                segments.extend(lines);
+                segments.sort_by(|a, b| {
+                    a.audio_start_time
+                        .partial_cmp(&b.audio_start_time)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.sequence_id.cmp(&b.sequence_id))
+                });
+                removed
+            }
+            Err(_) => 0,
+        };
+        if let Some(folder) = &self.folder {
+            if let Err(e) = write_transcripts_file(folder, &self.segments) {
+                warn!("Failed to write transcripts after the double pass: {}", e);
+            }
+        }
+        removed
+    }
+}
+
+/// Write transcripts.json atomically from the shared line store.
+fn write_transcripts_file(folder: &PathBuf, segments: &Arc<Mutex<Vec<TranscriptSegment>>>) -> Result<()> {
+    let segments_clone = segments
+        .lock()
+        .map(|s| s.clone())
+        .map_err(|_| anyhow::anyhow!("Failed to lock transcript segments"))?;
+    info!("Writing {} transcript segments to JSON", segments_clone.len());
+
+    let transcript_path = folder.join("transcripts.json");
+    let temp_path = folder.join(".transcripts.json.tmp");
+    let json = serde_json::json!({
+        "version": "1.0",
+        "segments": segments_clone,
+        "last_updated": chrono::Utc::now().to_rfc3339(),
+        "total_segments": segments_clone.len()
+    });
+    let json_string = serde_json::to_string_pretty(&json)
+        .map_err(|e| anyhow::anyhow!("JSON serialization failed: {}", e))?;
+    std::fs::write(&temp_path, &json_string)
+        .map_err(|e| anyhow::anyhow!("Failed to write temp file {}: {}", temp_path.display(), e))?;
+    std::fs::rename(&temp_path, &transcript_path)
+        .map_err(|e| anyhow::anyhow!("Failed to rename transcript file to {}: {}", transcript_path.display(), e))?;
+    info!("✅ Successfully wrote transcripts.json with {} segments", segments_clone.len());
+    Ok(())
+}
+
 /// New recording saver using incremental saving strategy
 pub struct RecordingSaver {
     incremental_saver: Option<Arc<AsyncMutex<IncrementalAudioSaver>>>,
@@ -291,59 +359,9 @@ impl RecordingSaver {
         Ok(())
     }
 
-    /// Write transcripts.json to disk (atomic write with temp file and validation)
+    /// Write transcripts.json to disk (atomic write with temp file)
     fn write_transcripts_json(&self, folder: &PathBuf) -> Result<()> {
-        // Clone segments to avoid holding lock during I/O
-        let segments_clone = if let Ok(segments) = self.transcript_segments.lock() {
-            segments.clone()
-        } else {
-            error!("Failed to lock transcript segments for writing");
-            return Err(anyhow::anyhow!("Failed to lock transcript segments"));
-        };
-
-        info!("Writing {} transcript segments to JSON", segments_clone.len());
-
-        let transcript_path = folder.join("transcripts.json");
-        let temp_path = folder.join(".transcripts.json.tmp");
-
-        // Create JSON structure
-        let json = serde_json::json!({
-            "version": "1.0",
-            "segments": segments_clone,
-            "last_updated": chrono::Utc::now().to_rfc3339(),
-            "total_segments": segments_clone.len()
-        });
-
-        // Serialize to pretty JSON string
-        let json_string = serde_json::to_string_pretty(&json)
-            .map_err(|e| {
-                error!("Failed to serialize transcripts to JSON: {}", e);
-                anyhow::anyhow!("JSON serialization failed: {}", e)
-            })?;
-
-        // Write to temp file with error handling
-        std::fs::write(&temp_path, &json_string)
-            .map_err(|e| {
-                error!("Failed to write transcript temp file to {}: {}", temp_path.display(), e);
-                anyhow::anyhow!("Failed to write temp file: {}", e)
-            })?;
-
-        // Verify temp file was written correctly
-        if !temp_path.exists() {
-            error!("Temp transcript file does not exist after write: {}", temp_path.display());
-            return Err(anyhow::anyhow!("Temp file verification failed"));
-        }
-
-        // Atomic rename
-        std::fs::rename(&temp_path, &transcript_path)
-            .map_err(|e| {
-                error!("Failed to rename transcript file from {} to {}: {}",
-                       temp_path.display(), transcript_path.display(), e);
-                anyhow::anyhow!("Failed to rename transcript file: {}", e)
-            })?;
-
-        info!("✅ Successfully wrote transcripts.json with {} segments", segments_clone.len());
-        Ok(())
+        write_transcripts_file(folder, &self.transcript_segments)
     }
 
     // in frontend/src-tauri/src/audio/recording_saver.rs
@@ -507,35 +525,18 @@ impl RecordingSaver {
             .unwrap_or(false)
     }
 
-    /// Tamlil: the double pass rewrote `[start, end)`. Lines that start in that range
-    /// are replaced by `lines`; later live lines in it are ignored. Returns how many
-    /// lines were removed.
+    /// Tamlil: a handle the double pass can keep while the saver moves through the stop sequence
+    pub fn transcript_store(&self) -> TranscriptStore {
+        TranscriptStore {
+            segments: self.transcript_segments.clone(),
+            finalised_ranges: self.finalised_ranges.clone(),
+            folder: self.meeting_folder.clone(),
+        }
+    }
+
+    /// Tamlil: the double pass rewrote `[start, end)` (see `TranscriptStore::replace_range`)
     pub fn replace_range(&self, start: f64, end: f64, lines: Vec<TranscriptSegment>) -> usize {
-        if let Ok(mut ranges) = self.finalised_ranges.lock() {
-            ranges.push((start, end));
-        }
-        let removed = match self.transcript_segments.lock() {
-            Ok(mut segments) => {
-                let before = segments.len();
-                segments.retain(|s| !(s.audio_start_time >= start && s.audio_start_time < end));
-                let removed = before - segments.len();
-                segments.extend(lines);
-                segments.sort_by(|a, b| {
-                    a.audio_start_time
-                        .partial_cmp(&b.audio_start_time)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then(a.sequence_id.cmp(&b.sequence_id))
-                });
-                removed
-            }
-            Err(_) => 0,
-        };
-        if let Some(folder) = &self.meeting_folder {
-            if let Err(e) = self.write_transcripts_json(folder) {
-                warn!("Failed to write transcripts after the double pass: {}", e);
-            }
-        }
-        removed
+        self.transcript_store().replace_range(start, end, lines)
     }
 
     /// Get accumulated transcript segments (for reload sync)
@@ -595,5 +596,11 @@ mod double_pass_tests {
         // but lines after the range are still welcome
         saver.add_transcript_segment(line(6, 15.0, "live"));
         assert_eq!(saver.get_transcript_segments().len(), 4);
+
+        // The handle lent to the stop-time tail pass edits the same lines
+        let store = saver.transcript_store();
+        assert_eq!(store.replace_range(10.0, 20.0, vec![line(12, 12.5, "tail pass")]), 2);
+        let texts: Vec<String> = saver.get_transcript_segments().into_iter().map(|s| s.text).collect();
+        assert_eq!(texts, vec!["second pass", "second pass", "tail pass"]);
     }
 }

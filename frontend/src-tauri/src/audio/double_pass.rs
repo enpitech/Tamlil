@@ -297,6 +297,17 @@ static LIVE_ENGINE: Mutex<Option<TranscriptionEngine>> = Mutex::new(None);
 static LIVE_BACKLOG: AtomicI64 = AtomicI64::new(0);
 /// The live worker is gone (stop sequence): nothing left to yield to, whatever the counter says.
 static LIVE_FINISHED: AtomicBool = AtomicBool::new(false);
+/// During the stop sequence the recording manager is out of its global slot, so the
+/// stop sequence lends the runner the transcript store directly.
+static TAIL_STORE: Mutex<Option<super::recording_saver::TranscriptStore>> = Mutex::new(None);
+
+fn replace_lines(start: f64, end: f64, lines: Vec<TranscriptSegment>) -> usize {
+    let store = TAIL_STORE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match store {
+        Some(store) => store.replace_range(start, end, lines),
+        None => super::recording_commands::replace_transcript_range(start, end, lines),
+    }
+}
 
 fn clone_engine(e: &TranscriptionEngine) -> TranscriptionEngine {
     match e {
@@ -355,8 +366,9 @@ pub fn is_active() -> bool {
 
 /// Stop sequence: wait for the queued sections (including the tail) to be refined.
 /// Runs after the live worker finished and before the model is unloaded.
-pub async fn finish<R: Runtime>(app: &AppHandle<R>) {
+pub async fn finish<R: Runtime>(app: &AppHandle<R>, store: Option<super::recording_saver::TranscriptStore>) {
     PENDING_COLLECTOR.lock().unwrap_or_else(|e| e.into_inner()).take();
+    *TAIL_STORE.lock().unwrap_or_else(|e| e.into_inner()) = store;
     LIVE_FINISHED.store(true, Ordering::SeqCst);
     let runner = RUNNER.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(Runner { handle, progress }) = runner else { return };
@@ -381,6 +393,7 @@ pub async fn finish<R: Runtime>(app: &AppHandle<R>) {
         }
     }
     *LIVE_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *TAIL_STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     info!("Double pass: finished in {:.1}s", started.elapsed().as_secs_f32());
 }
 
@@ -392,6 +405,7 @@ pub fn abort() {
         runner.handle.abort();
     }
     *LIVE_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *TAIL_STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 async fn run<R: Runtime>(app: AppHandle<R>, mut rx: mpsc::UnboundedReceiver<Section>, progress: Arc<Progress>) {
@@ -607,7 +621,7 @@ async fn process_section<R: Runtime>(app: &AppHandle<R>, section: Section, progr
     if lines.is_empty() {
         return Err(anyhow!("the second pass heard no speech"));
     }
-    let removed = super::recording_commands::replace_transcript_range(section_start, section_end, lines.clone());
+    let removed = replace_lines(section_start, section_end, lines.clone());
     debug!("Double pass: replaced {} live line(s)", removed);
     let updates: Vec<TranscriptUpdate> = lines
         .iter()
