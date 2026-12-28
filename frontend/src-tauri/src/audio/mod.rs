@@ -52,6 +52,8 @@ pub mod retranscription;
 pub mod import;
 // Tamlil: rolling second-pass re-transcription during the recording
 pub mod double_pass;
+// Tamlil: microphone and system audio as two transcription streams, with echo detection
+pub mod split_streams;
 
 pub use devices::{
     default_input_device, default_output_device, get_device_and_config, list_audio_devices,

@@ -406,7 +406,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     });
 
     // Start recording with resolved devices (replaces start_recording_with_defaults_and_auto_save call)
-    crate::audio::double_pass::prepare(&app, 48000);
+    crate::audio::double_pass::prepare(&app);
     let transcription_receiver = manager
         .start_recording(microphone_device, system_device, auto_save)
         .await
@@ -604,7 +604,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     });
 
     // Start recording with specified devices and auto_save setting
-    crate::audio::double_pass::prepare(&app, 48000);
+    crate::audio::double_pass::prepare(&app);
     let transcription_receiver = manager
         .start_recording(mic_device, system_device, auto_save)
         .await

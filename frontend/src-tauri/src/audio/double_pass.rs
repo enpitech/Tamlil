@@ -132,78 +132,6 @@ pub struct ProgressEvent {
 }
 
 // ---------------------------------------------------------------------------
-// 48 kHz -> 16 kHz: a stateful FIR low-pass and integer decimation, so the
-// section audio has no seams at the 50 ms mixing windows.
-// ---------------------------------------------------------------------------
-
-pub struct Decimator {
-    ratio: usize,
-    taps: Vec<f32>,
-    buf: Vec<f32>,
-}
-
-impl Decimator {
-    pub fn new(ratio: usize) -> Self {
-        let ratio = ratio.max(1);
-        // Windowed sinc, cutoff a little under the new Nyquist, 16 taps per input sample of delay.
-        let n = 16 * ratio + 1;
-        let fc = 0.45 / ratio as f64;
-        let mid = (n - 1) as f64 / 2.0;
-        let mut taps: Vec<f64> = (0..n)
-            .map(|i| {
-                let x = i as f64 - mid;
-                let sinc = if x == 0.0 { 2.0 * fc } else { (2.0 * std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * x) };
-                let window = 0.54 - 0.46 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos();
-                sinc * window
-            })
-            .collect();
-        let sum: f64 = taps.iter().sum();
-        for t in taps.iter_mut() {
-            *t /= sum;
-        }
-        Self { ratio, taps: taps.into_iter().map(|t| t as f32).collect(), buf: Vec::new() }
-    }
-
-    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        if self.ratio == 1 {
-            out.extend_from_slice(input);
-            return;
-        }
-        self.buf.extend_from_slice(input);
-        let n = self.taps.len();
-        let mut i = 0;
-        while i + n <= self.buf.len() {
-            let acc: f32 = self.buf[i..i + n].iter().zip(&self.taps).map(|(a, b)| a * b).sum();
-            out.push(acc);
-            i += self.ratio;
-        }
-        self.buf.drain(..i);
-    }
-}
-
-enum Resampler {
-    Fir(Decimator),
-    Generic(u32),
-}
-
-impl Resampler {
-    fn new(input_rate: u32) -> Self {
-        if input_rate as usize % SAMPLE_RATE == 0 {
-            Self::Fir(Decimator::new(input_rate as usize / SAMPLE_RATE))
-        } else {
-            Self::Generic(input_rate)
-        }
-    }
-
-    fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        match self {
-            Self::Fir(d) => d.process(input, out),
-            Self::Generic(rate) => out.extend(super::audio_processing::resample_audio(input, *rate, SAMPLE_RATE as u32)),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Collector: lives in the pipeline, decides where sections end
 // ---------------------------------------------------------------------------
 
@@ -216,21 +144,23 @@ pub struct LiveSegment {
     pub device: DeviceType,
 }
 
-/// Audio handed to the runner: `[start, end)` seconds of the recording, 16 kHz mono.
+/// Audio handed to the runner: `[start, end)` seconds of the recording, 16 kHz mono,
+/// the microphone and the system side kept apart (the microphone already muted where
+/// it was echo of the system audio).
 pub struct Section {
     pub start: f64,
     pub end: f64,
-    pub samples: Vec<i16>,
+    pub mic: Vec<i16>,
+    pub sys: Vec<i16>,
     pub live: Vec<LiveSegment>,
     pub is_tail: bool,
 }
 
 pub struct Collector {
-    resampler: Resampler,
-    scratch: Vec<f32>,
     /// 16 kHz audio since the last cut, as i16 to keep a long section affordable.
-    audio: Vec<i16>,
-    /// Absolute 16 kHz sample index of `audio[0]`.
+    mic: Vec<i16>,
+    sys: Vec<i16>,
+    /// Absolute 16 kHz sample index of `mic[0]` / `sys[0]`.
     base: usize,
     total: usize,
     last_cut: f64,
@@ -241,12 +171,15 @@ pub struct Collector {
     sections_sent: usize,
 }
 
+fn to_i16(samples: &[f32]) -> impl Iterator<Item = i16> + '_ {
+    samples.iter().map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+}
+
 impl Collector {
-    pub fn new(input_rate: u32, settings: Settings, sender: mpsc::UnboundedSender<Section>) -> Self {
+    pub fn new(settings: Settings, sender: mpsc::UnboundedSender<Section>) -> Self {
         Self {
-            resampler: Resampler::new(input_rate),
-            scratch: Vec::new(),
-            audio: Vec::new(),
+            mic: Vec::new(),
+            sys: Vec::new(),
             base: 0,
             total: 0,
             last_cut: 0.0,
@@ -263,12 +196,14 @@ impl Collector {
         self.total as f64 / SAMPLE_RATE as f64
     }
 
-    /// Mixed audio at the pipeline's rate, in the order it was recorded.
-    pub fn push_audio(&mut self, mixed: &[f32]) {
-        self.scratch.clear();
-        self.resampler.process(mixed, &mut self.scratch);
-        self.audio.extend(self.scratch.iter().map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16));
-        self.total += self.scratch.len();
+    /// One aligned pair of 16 kHz windows, in the order they were recorded.
+    pub fn push_audio(&mut self, mic_16k: &[f32], sys_16k: &[f32]) {
+        let n = mic_16k.len().max(sys_16k.len());
+        self.mic.extend(to_i16(mic_16k));
+        self.mic.resize(self.mic.len() + n - mic_16k.len(), 0);
+        self.sys.extend(to_i16(sys_16k));
+        self.sys.resize(self.sys.len() + n - sys_16k.len(), 0);
+        self.total += n;
     }
 
     /// A live VAD segment was sent for transcription.
@@ -310,9 +245,10 @@ impl Collector {
     }
 
     fn cut_at(&mut self, cut: f64, is_tail: bool) -> Option<(f64, f64)> {
-        let cut_sample = ((cut * SAMPLE_RATE as f64) as usize).clamp(self.base, self.base + self.audio.len());
+        let cut_sample = ((cut * SAMPLE_RATE as f64) as usize).clamp(self.base, self.base + self.mic.len());
         let cut = cut_sample as f64 / SAMPLE_RATE as f64;
-        let samples: Vec<i16> = self.audio.drain(..cut_sample - self.base).collect();
+        let mic: Vec<i16> = self.mic.drain(..cut_sample - self.base).collect();
+        let sys: Vec<i16> = self.sys.drain(..cut_sample - self.base).collect();
         self.base = cut_sample;
         let (live, rest): (Vec<LiveSegment>, Vec<LiveSegment>) = std::mem::take(&mut self.segments).into_iter().partition(|s| s.start < cut);
         self.segments = rest;
@@ -323,7 +259,7 @@ impl Collector {
             debug!("Double pass: {:.1}s-{:.1}s had no speech, dropped", range.0, range.1);
             return None;
         }
-        let section = Section { start: range.0, end: range.1, samples, live, is_tail };
+        let section = Section { start: range.0, end: range.1, mic, sys, live, is_tail };
         info!(
             "Double pass: section {:.1}s-{:.1}s ({} live clips{}) queued",
             section.start, section.end, section.live.len(), if is_tail { ", tail" } else { "" }
@@ -385,7 +321,7 @@ pub fn live_done() {
 
 /// Recording start: read the settings and, when the feature is on, start the runner
 /// and park a collector for the pipeline. Call before the pipeline is built.
-pub fn prepare<R: Runtime>(app: &AppHandle<R>, input_rate: u32) {
+pub fn prepare<R: Runtime>(app: &AppHandle<R>) {
     abort();
     LIVE_BACKLOG.store(0, Ordering::SeqCst);
     let settings = load_settings(app);
@@ -397,7 +333,7 @@ pub fn prepare<R: Runtime>(app: &AppHandle<R>, input_rate: u32) {
     let progress = Arc::new(Progress { queued: AtomicUsize::new(0), done: AtomicUsize::new(0), cancelled: AtomicBool::new(false) });
     let handle = tokio::spawn(run(app.clone(), rx, progress.clone()));
     *RUNNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Runner { handle, progress });
-    *PENDING_COLLECTOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(Collector::new(input_rate, settings.clone(), tx));
+    *PENDING_COLLECTOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(Collector::new(settings.clone(), tx));
     info!(
         "Double pass: on (sections of at least {:.0}s, cut at {:.1}s pauses)",
         settings.min_section_secs, settings.pause_secs
@@ -589,46 +525,44 @@ pub(crate) async fn transcribe_clip(engine: &TranscriptionEngine, samples: Vec<f
     }
 }
 
-/// Which live device a clip at `[start, end)` mostly overlapped.
-fn device_for(live: &[LiveSegment], start: f64, end: f64) -> DeviceType {
-    let mut mic = 0.0;
-    let mut sys = 0.0;
-    for s in live {
-        let overlap = (s.end.min(end) - s.start.max(start)).max(0.0);
-        match s.device {
-            DeviceType::Microphone => mic += overlap,
-            DeviceType::System => sys += overlap,
-        }
-    }
-    if sys > mic { DeviceType::System } else { DeviceType::Microphone }
-}
-
 fn display_time(seconds: f64) -> String {
     let total = seconds.max(0.0) as u64;
     format!("[{:02}:{:02}]", total / 60, total % 60)
 }
 
+/// Speech clips of one 16 kHz stream with the batch settings, split to the engine's window.
+fn clips_of(samples: &[i16]) -> Result<Vec<super::vad::SpeechSegment>> {
+    if samples.iter().all(|s| *s == 0) {
+        return Ok(Vec::new());
+    }
+    let audio: Vec<f32> = samples.iter().map(|s| *s as f32 / i16::MAX as f32).collect();
+    let mut clips = Vec::new();
+    for segment in &super::vad::get_speech_chunks(&audio, BATCH_VAD_REDEMPTION_MS)? {
+        if segment.samples.len() > MAX_CLIP_SAMPLES {
+            clips.extend(super::common::split_segment_at_silence(segment, MAX_CLIP_SAMPLES));
+        } else {
+            clips.push(segment.clone());
+        }
+    }
+    Ok(clips)
+}
+
 /// Re-transcribe one section and swap its lines in. Returns the number of new lines.
 async fn process_section<R: Runtime>(app: &AppHandle<R>, section: Section, progress: &Progress, context: &mut ClipContext) -> Result<usize> {
-    let audio: Vec<f32> = section.samples.iter().map(|s| *s as f32 / i16::MAX as f32).collect();
-    let clips = tokio::task::spawn_blocking(move || -> Result<Vec<super::vad::SpeechSegment>> {
-        let segments = super::vad::get_speech_chunks(&audio, BATCH_VAD_REDEMPTION_MS)?;
-        let mut clips = Vec::new();
-        for segment in &segments {
-            if segment.samples.len() > MAX_CLIP_SAMPLES {
-                clips.extend(super::common::split_segment_at_silence(segment, MAX_CLIP_SAMPLES));
-            } else {
-                clips.push(segment.clone());
-            }
-        }
+    let Section { start: section_start, end: section_end, mic, sys, .. } = section;
+    let clips = tokio::task::spawn_blocking(move || -> Result<Vec<(super::vad::SpeechSegment, DeviceType)>> {
+        let mut clips: Vec<(super::vad::SpeechSegment, DeviceType)> = Vec::new();
+        clips.extend(clips_of(&mic)?.into_iter().map(|c| (c, DeviceType::Microphone)));
+        clips.extend(clips_of(&sys)?.into_iter().map(|c| (c, DeviceType::System)));
+        clips.sort_by(|a, b| a.0.start_timestamp_ms.partial_cmp(&b.0.start_timestamp_ms).unwrap_or(std::cmp::Ordering::Equal));
         Ok(clips)
     })
     .await
     .map_err(|e| anyhow!("VAD task panicked: {}", e))??;
 
-    debug!("Double pass: {:.1}s-{:.1}s has {} clip(s)", section.start, section.end, clips.len());
+    debug!("Double pass: {:.1}s-{:.1}s has {} clip(s)", section_start, section_end, clips.len());
     let mut lines: Vec<TranscriptSegment> = Vec::new();
-    for clip in clips {
+    for (clip, device) in clips {
         if clip.samples.len() < MIN_CLIP_SAMPLES {
             continue;
         }
@@ -639,15 +573,15 @@ async fn process_section<R: Runtime>(app: &AppHandle<R>, section: Section, progr
         if !engine.is_model_loaded().await {
             return Err(anyhow!("model unloaded"));
         }
-        let start = section.start + clip.start_timestamp_ms / 1000.0;
-        let end = section.start + clip.end_timestamp_ms / 1000.0;
+        let start = section_start + clip.start_timestamp_ms / 1000.0;
+        let end = section_start + clip.end_timestamp_ms / 1000.0;
         let (text, confidence) = transcribe_clip(&engine, clip.samples.clone(), context.prompt_for(start)).await?;
         let text = text.trim().to_string();
         if text.is_empty() {
             continue;
         }
         context.remember(&text, end);
-        let speaker = crate::speaker_id::identify(&clip.samples, device_for(&section.live, start, end));
+        let speaker = crate::speaker_id::identify(&clip.samples, device);
         if let Some(s) = speaker.as_ref().filter(|s| s.relabeled) {
             super::recording_commands::relabel_saved_speaker(s.index, &s.label);
             let _ = app.emit("speaker-renamed", s);
@@ -669,7 +603,7 @@ async fn process_section<R: Runtime>(app: &AppHandle<R>, section: Section, progr
     if lines.is_empty() {
         return Err(anyhow!("the second pass heard no speech"));
     }
-    let removed = super::recording_commands::replace_transcript_range(section.start, section.end, lines.clone());
+    let removed = super::recording_commands::replace_transcript_range(section_start, section_end, lines.clone());
     debug!("Double pass: replaced {} live line(s)", removed);
     let updates: Vec<TranscriptUpdate> = lines
         .iter()
@@ -690,7 +624,7 @@ async fn process_section<R: Runtime>(app: &AppHandle<R>, section: Section, progr
         .collect();
     let _ = app.emit(
         "transcript-replaced",
-        serde_json::json!({ "start": section.start, "end": section.end, "segments": updates }),
+        serde_json::json!({ "start": section_start, "end": section_end, "segments": updates }),
     );
     Ok(lines.len())
 }
@@ -702,43 +636,17 @@ mod tests {
     fn collector(min_section: f64, pause: f64) -> (Collector, mpsc::UnboundedReceiver<Section>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let settings = Settings { enabled: true, min_section_secs: min_section, pause_secs: pause };
-        (Collector::new(48_000, settings, tx), rx)
+        (Collector::new(settings, tx), rx)
     }
 
     fn advance(c: &mut Collector, seconds: f64) {
-        // 50 ms windows of a quiet tone, like the pipeline sends
-        let window: Vec<f32> = (0..2400).map(|i| (i as f32 * 0.05).sin() * 0.1).collect();
+        // 50 ms windows at 16 kHz of a quiet tone on the microphone and silence on the system side
+        let window: Vec<f32> = (0..800).map(|i| (i as f32 * 0.05).sin() * 0.1).collect();
+        let silence = vec![0.0f32; 800];
         let windows = (seconds / 0.05).round() as usize;
         for _ in 0..windows {
-            c.push_audio(&window);
+            c.push_audio(&window, &silence);
         }
-    }
-
-    #[test]
-    fn decimator_keeps_time_and_passes_low_frequencies() {
-        let mut d = Decimator::new(3);
-        let secs = 2.0;
-        let input: Vec<f32> = (0..(48_000.0 * secs) as usize)
-            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
-            .collect();
-        let mut out = Vec::new();
-        for chunk in input.chunks(2400) {
-            d.process(chunk, &mut out);
-        }
-        // One output per three inputs, minus the filter's warm-up
-        assert!((out.len() as i64 - 32_000).abs() <= 20, "got {} samples", out.len());
-        let rms = (out[8000..].iter().map(|s| s * s).sum::<f32>() / (out.len() - 8000) as f32).sqrt();
-        assert!((rms - 0.707).abs() < 0.02, "440 Hz tone attenuated: rms {}", rms);
-
-        // A tone above the new Nyquist is removed instead of aliased
-        let mut d = Decimator::new(3);
-        let high: Vec<f32> = (0..96_000)
-            .map(|i| (2.0 * std::f32::consts::PI * 12_000.0 * i as f32 / 48_000.0).sin())
-            .collect();
-        let mut out = Vec::new();
-        d.process(&high, &mut out);
-        let rms = (out[8000..].iter().map(|s| s * s).sum::<f32>() / (out.len() - 8000) as f32).sqrt();
-        assert!(rms < 0.02, "12 kHz leaked through: rms {}", rms);
     }
 
     #[test]
@@ -761,7 +669,8 @@ mod tests {
         let section = rx.try_recv().expect("section sent");
         assert_eq!(section.live.len(), 7);
         assert!(!section.is_tail);
-        assert!((section.samples.len() as f64 / 16_000.0 - 70.5).abs() < 0.06);
+        assert!((section.mic.len() as f64 / 16_000.0 - 70.5).abs() < 0.06);
+        assert_eq!(section.mic.len(), section.sys.len());
 
         // Then more talking and the end of the recording
         advance(&mut c, 20.0);
@@ -782,7 +691,7 @@ mod tests {
         advance(&mut c, 61.0);
         assert!(c.tick(false).is_none());
         assert!(rx.try_recv().is_err(), "silence must not be transcribed");
-        assert!(c.audio.len() < 16_000, "silent audio should have been released");
+        assert!(c.mic.len() < 16_000, "silent audio should have been released");
 
         // A speaker who never stops: the pause check never passes while speech is on
         for i in 0..12 {
@@ -794,17 +703,6 @@ mod tests {
         c.finish();
         let tail = rx.try_recv().expect("tail");
         assert_eq!(tail.live.len(), 12);
-    }
-
-    #[test]
-    fn device_follows_the_overlapping_live_segment() {
-        let live = vec![
-            LiveSegment { start: 0.0, end: 5.0, device: DeviceType::Microphone },
-            LiveSegment { start: 5.0, end: 20.0, device: DeviceType::System },
-        ];
-        assert_eq!(device_for(&live, 1.0, 4.0), DeviceType::Microphone);
-        assert_eq!(device_for(&live, 3.0, 12.0), DeviceType::System);
-        assert_eq!(device_for(&live, 30.0, 31.0), DeviceType::Microphone);
     }
 
     #[test]
