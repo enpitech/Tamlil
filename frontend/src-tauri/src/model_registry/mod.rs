@@ -565,7 +565,7 @@ const IVRIT_WHISPER_MODELS: &[(&str, &str, &str, &str, u64, &str)] = &[
         "ggml-ivrit-large-v3-turbo.bin",
         "https://huggingface.co/ivrit-ai/whisper-large-v3-turbo-ggml/resolve/main/ggml-model.bin",
         1549,
-        "Hebrew fine-tune of Whisper large-v3-turbo by ivrit.ai: the most accurate open Hebrew model on conversational audio (7.1% WER on ivrit.ai's WhatsApp set, 5.3% on read speech). Best choice when accuracy matters more than speed.",
+        "Hebrew fine-tune of Whisper large-v3-turbo by ivrit.ai: on conversational Hebrew it matches or beats the commercial services on ivrit.ai's leaderboard (7.3% WER on voice messages, 5.1% on a podcast). Best choice when accuracy matters more than speed.",
     ),
     (
         "ivrit-large-v3",
@@ -573,7 +573,7 @@ const IVRIT_WHISPER_MODELS: &[(&str, &str, &str, &str, u64, &str)] = &[
         "ggml-ivrit-large-v3.bin",
         "https://huggingface.co/ivrit-ai/whisper-large-v3-ggml/resolve/main/ggml-model.bin",
         2952,
-        "Hebrew fine-tune of the full Whisper large-v3 by ivrit.ai: same training data as Turbo with one post-training epoch instead of two, twice the size and slower. ivrit.ai publishes no numbers showing it ahead of Turbo.",
+        "Hebrew fine-tune of the full Whisper large-v3 by ivrit.ai: a hair more accurate than Turbo on ivrit.ai's leaderboard (7.2% vs 7.3% WER on voice messages, better on phone calls), but twice the size and slower.",
     ),
     (
         "ivrit-large-v3-turbo-q4",
