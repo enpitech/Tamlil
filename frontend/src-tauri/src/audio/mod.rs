@@ -56,6 +56,7 @@ pub mod double_pass;
 pub mod mixed_stream;
 // Tamlil: text the engine makes up over near-silence
 pub mod invented_lines;
+pub mod noise_suppression;
 
 pub use devices::{
     default_input_device, default_output_device, get_device_and_config, list_audio_devices,
@@ -115,7 +116,7 @@ pub use diagnostics::{
 };
 
 // Export FFmpeg mixer
-pub use ffmpeg_mixer::{FFmpegAudioMixer, BufferStats, RNNOISE_APPLY_ENABLED};
+pub use ffmpeg_mixer::{FFmpegAudioMixer, BufferStats};
 
 pub use vad::{extract_speech_16k};
 

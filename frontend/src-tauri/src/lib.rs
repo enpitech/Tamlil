@@ -803,6 +803,8 @@ pub fn run() {
             audio::double_pass::double_pass_get_settings,
             audio::double_pass::double_pass_set_settings,
             audio::double_pass::double_pass_skip,
+            audio::noise_suppression::noise_suppression_get,
+            audio::noise_suppression::noise_suppression_set,
             audio::recording_preferences::set_recording_preferences,
             audio::recording_preferences::get_default_recordings_folder_path,
             audio::recording_preferences::open_recordings_folder,

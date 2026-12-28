@@ -3,6 +3,7 @@ import { Switch } from '@/components/ui/switch';
 import { FolderOpen } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { DeviceSelection, SelectedDevices } from '@/components/DeviceSelection';
+import { NoiseSuppressionSettings } from '@/components/NoiseSuppressionSettings';
 import Analytics from '@/lib/analytics';
 import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
@@ -342,7 +343,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         <div className="border-t pt-6">
           <h4 className="text-base font-medium text-gray-900 mb-4">Default Audio Devices</h4>
           <p className="text-sm text-gray-600 mb-4">
-            Set your preferred microphone and system audio devices for recording. These will be automatically selected when starting new recordings.
+            Set the audio devices to record from. They will be automatically selected when starting new recordings.
           </p>
 
           {isRecording && (
@@ -365,6 +366,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
               disabled={saving || isRecording}
             />
           </div>
+          <NoiseSuppressionSettings disabled={isRecording} />
         </div>
       </div>
     </div>

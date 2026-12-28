@@ -7,6 +7,7 @@ import { AudioBackendSelector } from './AudioBackendSelector';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
 import Analytics from '@/lib/analytics';
+import { usePlatform } from '@/hooks/usePlatform';
 
 export interface AudioDevice {
   name: string;
@@ -38,6 +39,9 @@ interface DeviceSelectionProps {
 }
 
 export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = false }: DeviceSelectionProps) {
+  // Tamlil: macOS taps everything the computer plays, whatever the output device,
+  // so there is nothing to choose there. Windows and Linux capture one output.
+  const isMac = usePlatform() === 'macos';
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -381,7 +385,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
         </div>
 
         {/* System Audio Selection */}
-        <div className="space-y-2">
+        {!isMac && <div className="space-y-2">
           <div className="flex items-center gap-2">
             <Speaker className="h-4 w-4 text-gray-600" />
             <Label htmlFor="system-selection" className="text-sm font-medium text-gray-700">
@@ -420,13 +424,13 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
               <AudioBackendSelector disabled={disabled} />
             </div>
           )}
-        </div>
+        </div>}
       </div>
 
       {/* Info text */}
       <div className="text-xs text-gray-500 space-y-1">
         <p>• <strong>Microphone:</strong> Records your voice and ambient sound</p>
-        <p>• <strong>System Audio:</strong> Records computer audio (music, calls, etc.)</p>
+        <p>• <strong>System Audio:</strong> {isMac ? 'Everything your Mac plays is recorded, on any speaker or headphones' : 'Records computer audio (music, calls, etc.)'}</p>
         {isMonitoring && (
           <p>• <strong>Mic Levels:</strong> Green = good, Yellow = loud, Red = too loud</p>
         )}

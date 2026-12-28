@@ -300,9 +300,11 @@ impl NoiseSuppressionProcessor {
             // Apply noise suppression
             // process_frame(output: &mut [f32], input: &[f32]) -> f32
             // Returns VAD probability (0.0-1.0), higher means more likely to be speech
-            let _vad_prob = self.denoiser.process_frame(&mut denoised_frame, &frame);
+            // Tamlil: RNNoise works on the i16 scale, not on -1.0..1.0
+            let scaled: Vec<f32> = frame.iter().map(|s| s * 32768.0).collect();
+            let _vad_prob = self.denoiser.process_frame(&mut denoised_frame, &scaled);
 
-            output.extend_from_slice(&denoised_frame);
+            output.extend(denoised_frame.iter().map(|s| (s / 32768.0).clamp(-1.0, 1.0)));
         }
 
         // Return processed output without forcing length matching
@@ -330,8 +332,10 @@ impl NoiseSuppressionProcessor {
             input_frame.resize(self.frame_size, 0.0);
         }
 
+        input_frame.iter_mut().for_each(|s| *s *= 32768.0);
         let mut output = vec![0.0f32; self.frame_size];
         self.denoiser.process_frame(&mut output, &input_frame);
+        output.iter_mut().for_each(|s| *s = (*s / 32768.0).clamp(-1.0, 1.0));
         self.frame_buffer.clear();
 
         // Return only the original samples (without padding)
@@ -736,4 +740,28 @@ pub fn write_transcript_json_to_file(
     std::fs::write(&file_path, json_string)?;
 
     Ok(file_path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod noise_suppression_tests {
+    use super::*;
+
+    /// Fan-like noise on the -1.0..1.0 scale must nearly disappear. Without the
+    /// conversion to the i16 range RNNoise expects, it passes through unchanged.
+    #[test]
+    fn fan_noise_is_removed() {
+        let mut seed = 1u32;
+        let mut low = 0.0f32;
+        let noise: Vec<f32> = (0..48_000 * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                low += 0.06 * ((seed >> 8) as f32 / 8_388_608.0 - 1.0 - low);
+                low * 0.3
+            })
+            .collect();
+        let out = NoiseSuppressionProcessor::new(48_000).unwrap().process(&noise);
+        let rms = |s: &[f32]| (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt();
+        assert_eq!(out.len(), noise.len());
+        assert!(rms(&out[96_000..]) < 0.1 * rms(&noise[96_000..]), "{} vs {}", rms(&out[96_000..]), rms(&noise[96_000..]));
+    }
 }

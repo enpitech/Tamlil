@@ -637,3 +637,96 @@ async fn qa_recording_live_path() {
     ));
     assert!(held_back < 17_000.0, "live text held back {:.1}s", held_back / 1000.0);
 }
+
+/// Does noise suppression help or hurt recognition? Excerpts of real recordings
+/// (`TAMLIL_QA_NOISE_CLIPS`: comma-separated 48 kHz mono f32le files) run through the
+/// microphone chain and the live path, clean and with synthetic noise, with and
+/// without RNNoise. The reference is the model's own transcript of the clean clip, so
+/// the numbers say how much each condition changes the text, not absolute accuracy.
+#[tokio::test]
+#[ignore]
+async fn qa_noise_suppression() {
+    use app_lib::audio::audio_processing::{LoudnessNormalizer, NoiseSuppressionProcessor};
+    use app_lib::audio::{invented_lines::is_invented, mixed_stream::MixedStream};
+    const LEAD: usize = 10 * 48_000; // speech-free start: anything transcribed there is made up
+
+    let model = std::env::var("TAMLIL_QA_RECORDING_MODEL").unwrap_or_else(|_| HEBREW_MODEL.to_string());
+    let engine = whisper_with(&model).await;
+    let clips = std::env::var("TAMLIL_QA_NOISE_CLIPS").expect("TAMLIL_QA_NOISE_CLIPS");
+    let mut out = String::from("| clip | noise | suppression | words changed | words | words in the speech-free start |\n|---|---|---|---|---|---|\n");
+    for (c, path) in clips.split(',').enumerate() {
+        let mut clip = vec![0.0f32; LEAD];
+        clip.extend(fs::read(path).expect("clip").chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        let speech_rms = (clip[LEAD..].iter().map(|s| s * s).sum::<f32>() / (clip.len() - LEAD) as f32).sqrt();
+        let mut reference = String::new();
+        for (noise, snr_db) in [("none", 0.0f32), ("fan", 10.0), ("fan", 3.0), ("typing", 5.0)] {
+            let mut seed = 1u32;
+            let mut random = move || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
+            };
+            let (mut low, mut click, mut next) = (0.0f32, 0.0f32, 0usize);
+            let mut added: Vec<f32> = (0..clip.len())
+                .map(|i| match noise {
+                    "fan" => {
+                        low += 0.06 * (random() - low);
+                        low + 0.02 * random() + 0.03 * (i as f32 * 120.0 * std::f32::consts::TAU / 48_000.0).sin()
+                    }
+                    "typing" => {
+                        if i >= next {
+                            click = 1.0;
+                            next = i + 5_000 + ((random() + 1.0) * 6_000.0) as usize;
+                        }
+                        click *= 0.997;
+                        click * random()
+                    }
+                    _ => 0.0,
+                })
+                .collect();
+            let rms = (added.iter().map(|s| s * s).sum::<f32>() / added.len() as f32).sqrt();
+            if rms > 0.0 {
+                let gain = speech_rms / rms / 10f32.powf(snr_db / 20.0);
+                added.iter_mut().for_each(|s| *s *= gain);
+            }
+            for suppress in [false, true] {
+                let mut suppressor = NoiseSuppressionProcessor::new(48_000).expect("rnnoise");
+                let mut normalizer = LoudnessNormalizer::new(1, 48_000).expect("normalizer");
+                let mut stream = MixedStream::new(48_000, 500).expect("stream");
+                let input: Vec<f32> = clip.iter().zip(&added).map(|(a, b)| (a + b).clamp(-1.0, 1.0)).collect();
+                let mut segments = Vec::new();
+                for window in input.chunks(28_800) {
+                    let w = if suppress { suppressor.process(window) } else { window.to_vec() };
+                    let w: Vec<f32> = normalizer.normalize_loudness(&w).iter().map(|s| s.clamp(-1.0, 1.0)).collect();
+                    segments.extend(stream.process(&w, &w, &w).expect("process"));
+                }
+                segments.extend(stream.flush().expect("flush"));
+                let (mut text, mut early) = (String::new(), 0usize);
+                for (s, _) in segments {
+                    let seconds = (s.end_timestamp_ms - s.start_timestamp_ms) / 1000.0;
+                    let (line, confidence, _) = engine
+                        .transcribe_audio_with_confidence(s.samples, Some("he".to_string()))
+                        .await
+                        .expect("transcribe");
+                    if is_invented(&line, Some(confidence), seconds) {
+                        continue;
+                    }
+                    if s.end_timestamp_ms < 9_500.0 {
+                        early += line.split_whitespace().count();
+                    }
+                    text.push_str(&line);
+                    text.push(' ');
+                }
+                if reference.is_empty() {
+                    reference = text.clone();
+                }
+                let (rate, _, _) = wer(&reference, &text);
+                let label = if noise == "none" { "none".to_string() } else { format!("{noise} {snr_db:.0} dB") };
+                out += &format!(
+                    "| {} | {} | {} | {:.1}% | {} | {} |\n",
+                    c + 1, label, if suppress { "on" } else { "off" }, rate * 100.0, normalise(&text).len(), early
+                );
+            }
+        }
+    }
+    report(&format!("\n## Noise suppression ({model})\n\n{out}"));
+}
