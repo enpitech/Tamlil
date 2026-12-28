@@ -18,7 +18,7 @@ This only works when the bundles are signed with the real updater key: `latest.j
 
 ### macOS permissions survive updates only with a stable signature
 
-macOS ties the Screen Recording and microphone grants to the app's code signature. Ad-hoc signed builds (the default when no certificate is configured) all differ, so after every update macOS shows the permission prompt again even though Tamlil is already switched on in System Settings (remove the entry with "−" and allow again, or run `tccutil reset ScreenCapture com.enpitech.tamlil`). To stop that, continuous builds sign with the certificate in the `APPLE_CERTIFICATE` secret whenever it exists:
+macOS ties the Screen Recording and microphone grants to the app's code signature. Ad-hoc signed builds (the default when no certificate is configured) all differ, so after every update macOS shows the permission prompt again even though Tamlil is already switched on in System Settings (remove the entry with "−" and allow again, quit Tamlil, and open it again; system audio has its own entry under "System Audio Recording Only"). To stop that, continuous builds sign with the certificate in the `APPLE_CERTIFICATE` secret whenever it exists:
 
 - **Developer ID Application** certificate (paid Apple Developer account): also what releases need for notarisation.
 - **Self-signed certificate**, free: on a Mac, Keychain Access → Certificate Assistant → Create a Certificate…, name e.g. `Tamlil`, Identity Type *Self Signed Root*, Certificate Type *Code Signing*. Then in Keychain Access select the certificate (with its private key), File → Export Items… as `.p12` with a password. Gatekeeper still needs right-click → Open on first launch, but the signature is the same on every build, so permissions stick.

@@ -509,11 +509,13 @@ jobs:
           echo $APPLE_CERTIFICATE | base64 --decode > certificate.p12
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security default-keychain -s build.keychain
+          # codesign only looks in the search list
+          security list-keychains -d user -s build.keychain
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security set-keychain-settings -t 3600 -u build.keychain
           security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
-          security find-identity -v -p codesigning build.keychain
+          security find-identity -p codesigning build.keychain
 
       - name: Verify certificate
         if: contains(inputs.platform, 'macos') && env.SIGN_MAC == 'true'
@@ -522,6 +524,8 @@ jobs:
           # A Developer ID when there is one, otherwise the first signing identity (self-signed certificates)
           CERT_INFO=$(echo "$IDENTITIES" | grep "Developer ID Application" | head -n1 || true)
           if [[ -z "$CERT_INFO" ]]; then
+            # -v lists trusted certificates only, which a self-signed one never is on the runner
+            IDENTITIES=$(security find-identity -p codesigning build.keychain)
             CERT_INFO=$(echo "$IDENTITIES" | grep -E '^\s*[0-9]+\)' | head -n1 || true)
           fi
           CERT_ID=$(echo "$CERT_INFO" | awk -F'"' '{print $2}')
