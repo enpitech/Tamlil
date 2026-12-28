@@ -7,6 +7,13 @@ use std::time::Duration;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use whisper_rs::{WhisperContext, WhisperContextParameters, FullParams, SamplingStrategy};
+
+/// Tamlil: decoding options beyond the hardware-adaptive defaults.
+#[derive(Debug, Clone, Default)]
+pub struct TranscribeOptions {
+    /// Text whisper is conditioned on before the audio (the previous clip's words).
+    pub initial_prompt: Option<String>,
+}
 use serde::{Serialize, Deserialize};
 use anyhow::{Result, anyhow};
 use reqwest::Client;
@@ -612,6 +619,12 @@ impl WhisperEngine {
     
     /// Transcribe audio with streaming support for partial results and adaptive quality
     pub async fn transcribe_audio_with_confidence(&self, audio_data: Vec<f32>, language: Option<String>) -> Result<(String, f32, bool)> {
+        self.transcribe_audio_with_options(audio_data, language, TranscribeOptions::default()).await
+    }
+
+    /// Tamlil: `transcribe_audio_with_confidence` with extra decoding options
+    /// (used by the double pass, which has context the live path lacks).
+    pub async fn transcribe_audio_with_options(&self, audio_data: Vec<f32>, language: Option<String>, options: TranscribeOptions) -> Result<(String, f32, bool)> {
         let ctx_lock = self.current_context.read().await;
         let ctx = ctx_lock.as_ref()
             .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
@@ -637,6 +650,10 @@ impl WhisperEngine {
         };
         params.set_language(language_code);
         params.set_translate(should_translate);
+        if let Some(prompt) = options.initial_prompt.as_deref().filter(|p| !p.trim().is_empty()) {
+            // Text of the preceding clip: keeps names, spelling and agreement consistent
+            params.set_initial_prompt(prompt);
+        }
 
         // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics
         // The "single timestamp ending - skip entire chunk" optimization incorrectly discards

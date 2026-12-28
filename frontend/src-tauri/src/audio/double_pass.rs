@@ -455,6 +455,7 @@ pub fn abort() {
 }
 
 async fn run<R: Runtime>(app: AppHandle<R>, mut rx: mpsc::UnboundedReceiver<Section>, progress: Arc<Progress>) {
+    let mut context = ClipContext::default();
     while let Some(section) = rx.recv().await {
         progress.queued.fetch_add(1, Ordering::SeqCst);
         if progress.cancelled.load(Ordering::SeqCst) {
@@ -473,7 +474,7 @@ async fn run<R: Runtime>(app: AppHandle<R>, mut rx: mpsc::UnboundedReceiver<Sect
         );
         let started = Instant::now();
         let range = (section.start, section.end);
-        match process_section(&app, section, &progress).await {
+        match process_section(&app, section, &progress, &mut context).await {
             Ok(n) => info!(
                 "Double pass: {:.1}s-{:.1}s refined into {} line(s) in {:.1}s",
                 range.0, range.1, n, started.elapsed().as_secs_f32()
@@ -511,12 +512,72 @@ fn live_engine() -> Option<TranscriptionEngine> {
     LIVE_ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(clone_engine)
 }
 
-/// One clip through whatever engine the live path is using.
-pub(crate) async fn transcribe_clip(engine: &TranscriptionEngine, samples: Vec<f32>) -> Result<(String, f32)> {
+/// Longest gap after which the previous clip no longer counts as context.
+const CONTEXT_MAX_GAP_SECS: f64 = 30.0;
+/// Characters of the previous clip handed to whisper as its prompt (it reads the
+/// last ones; whisper's prompt window is 224 tokens).
+const CONTEXT_MAX_CHARS: usize = 200;
+
+/// The words just before the clip being transcribed, carried across sections.
+#[derive(Debug, Default, Clone)]
+pub struct ClipContext {
+    text: String,
+    end: f64,
+}
+
+impl ClipContext {
+    /// Prompt for a clip starting at `start`, or `None` when the previous clip is
+    /// too old, empty, or looks like a decoding loop (which would poison the next clip).
+    pub fn prompt_for(&self, start: f64) -> Option<String> {
+        if self.text.trim().is_empty() || start - self.end > CONTEXT_MAX_GAP_SECS || looks_degenerate(&self.text) {
+            return None;
+        }
+        Some(tail_chars(self.text.trim(), CONTEXT_MAX_CHARS))
+    }
+
+    pub fn remember(&mut self, text: &str, end: f64) {
+        self.text = text.to_string();
+        self.end = end;
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let skip = count - max_chars;
+    let cut = text.char_indices().nth(skip).map(|(i, _)| i).unwrap_or(0);
+    // Start at a word boundary so the prompt does not open mid-word
+    let tail = &text[cut..];
+    match tail.find(char::is_whitespace) {
+        Some(ws) if ws + 1 < tail.len() => tail[ws + 1..].to_string(),
+        _ => tail.to_string(),
+    }
+}
+
+/// A clip whose words mostly repeat is a whisper loop, not speech.
+fn looks_degenerate(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 8 {
+        return false;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for w in &words {
+        *counts.entry(*w).or_insert(0usize) += 1;
+    }
+    let top = counts.values().copied().max().unwrap_or(0);
+    top * 3 > words.len() || counts.len() * 3 < words.len()
+}
+
+/// One clip through whatever engine the live path is using. `prompt` is the text of
+/// the preceding clip; only whisper can use it.
+pub(crate) async fn transcribe_clip(engine: &TranscriptionEngine, samples: Vec<f32>, prompt: Option<String>) -> Result<(String, f32)> {
     match engine {
         TranscriptionEngine::Whisper(w) => {
             let language = crate::language_routing::session::whisper_language();
-            let (text, confidence, _) = w.transcribe_audio_with_confidence(samples, language).await?;
+            let options = crate::whisper_engine::TranscribeOptions { initial_prompt: prompt };
+            let (text, confidence, _) = w.transcribe_audio_with_options(samples, language, options).await?;
             Ok((text, confidence))
         }
         TranscriptionEngine::Parakeet(p) => Ok((p.transcribe_audio(samples).await?, 0.9)),
@@ -548,7 +609,7 @@ fn display_time(seconds: f64) -> String {
 }
 
 /// Re-transcribe one section and swap its lines in. Returns the number of new lines.
-async fn process_section<R: Runtime>(app: &AppHandle<R>, section: Section, progress: &Progress) -> Result<usize> {
+async fn process_section<R: Runtime>(app: &AppHandle<R>, section: Section, progress: &Progress, context: &mut ClipContext) -> Result<usize> {
     let audio: Vec<f32> = section.samples.iter().map(|s| *s as f32 / i16::MAX as f32).collect();
     let clips = tokio::task::spawn_blocking(move || -> Result<Vec<super::vad::SpeechSegment>> {
         let segments = super::vad::get_speech_chunks(&audio, BATCH_VAD_REDEMPTION_MS)?;
@@ -580,11 +641,12 @@ async fn process_section<R: Runtime>(app: &AppHandle<R>, section: Section, progr
         }
         let start = section.start + clip.start_timestamp_ms / 1000.0;
         let end = section.start + clip.end_timestamp_ms / 1000.0;
-        let (text, confidence) = transcribe_clip(&engine, clip.samples.clone()).await?;
+        let (text, confidence) = transcribe_clip(&engine, clip.samples.clone(), context.prompt_for(start)).await?;
         let text = text.trim().to_string();
         if text.is_empty() {
             continue;
         }
+        context.remember(&text, end);
         let speaker = crate::speaker_id::identify(&clip.samples, device_for(&section.live, start, end));
         if let Some(s) = speaker.as_ref().filter(|s| s.relabeled) {
             super::recording_commands::relabel_saved_speaker(s.index, &s.label);
@@ -743,6 +805,29 @@ mod tests {
         assert_eq!(device_for(&live, 1.0, 4.0), DeviceType::Microphone);
         assert_eq!(device_for(&live, 3.0, 12.0), DeviceType::System);
         assert_eq!(device_for(&live, 30.0, 31.0), DeviceType::Microphone);
+    }
+
+    #[test]
+    fn clip_context_prompts_with_the_recent_tail_only() {
+        let mut ctx = ClipContext::default();
+        assert_eq!(ctx.prompt_for(10.0), None, "nothing said yet");
+
+        ctx.remember("שלום לכולם, נתחיל בסקירה של הרבעון", 12.0);
+        assert_eq!(ctx.prompt_for(13.5).as_deref(), Some("שלום לכולם, נתחיל בסקירה של הרבעון"));
+        assert_eq!(ctx.prompt_for(50.0), None, "too long ago");
+
+        // Long text: only the last words, never cut inside a word or a character
+        let long: String = (0..60).map(|i| format!("מילה{} ", i)).collect();
+        ctx.remember(&long, 100.0);
+        let p = ctx.prompt_for(101.0).unwrap();
+        assert!(p.chars().count() <= CONTEXT_MAX_CHARS);
+        assert!(p.starts_with("מילה"), "starts mid-word: {}", p);
+        assert!(p.ends_with("מילה59"));
+
+        // A decoding loop is not context
+        ctx.remember("תודה תודה תודה תודה תודה תודה תודה תודה תודה", 200.0);
+        assert_eq!(ctx.prompt_for(201.0), None);
+        assert!(!looks_degenerate("אז מה שאמרתי קודם זה שהתקציב של השנה הבאה צריך להיות מוכן עד סוף החודש"));
     }
 
     #[test]
