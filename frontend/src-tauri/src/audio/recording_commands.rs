@@ -99,6 +99,32 @@ fn finalize_recording_start() {
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
 }
 
+/// Tamlil: a system device was selected but nothing audible has arrived from it after
+/// this long. On macOS this is what a stale Screen Recording permission looks like
+/// (the stream opens, no samples come), and nothing else would tell the user.
+const SYSTEM_AUDIO_SILENCE_GRACE_SECS: u64 = 15;
+
+fn spawn_system_audio_watch<R: Runtime>(app: AppHandle<R>, session: Arc<super::RecordingState>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(SYSTEM_AUDIO_SILENCE_GRACE_SECS)).await;
+        if !session.is_recording() || session.system_signal_seen() {
+            return;
+        }
+        let Some(device) = session.get_system_device() else { return };
+        let hint = if cfg!(target_os = "macos") {
+            "Open System Settings → Privacy & Security → Screen & System Audio Recording, switch Tamlil off and on again, then restart the recording. After an update macOS can treat the app as new and quietly stop delivering system audio."
+        } else {
+            "Check that the selected system audio device is the one the meeting plays through."
+        };
+        let message = format!(
+            "Nothing has come through from \"{}\" for {} seconds: the other side of the call is not being recorded or transcribed. {}",
+            device.name, SYSTEM_AUDIO_SILENCE_GRACE_SECS, hint
+        );
+        warn!("🔇 {}", message);
+        let _ = app.emit("system-audio-silent", serde_json::json!({ "message": message, "device": device.name }));
+    });
+}
+
 // Global recording manager and transcription task to keep them alive during recording
 static RECORDING_MANAGER: Mutex<Option<RecordingManager>> = Mutex::new(None);
 static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
@@ -427,6 +453,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         *global_manager = Some(manager);
     }
 
+    // Tamlil: tell the user when the system side stays silent
+    spawn_system_audio_watch(app.clone(), session.clone());
+
     // Spawn background device event processor (mic-disconnect fallback).
     if let Some(receiver) = device_event_receiver {
         spawn_device_event_processor(app.clone(), receiver, session);
@@ -624,6 +653,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
         *global_manager = Some(manager);
     }
+
+    // Tamlil: tell the user when the system side stays silent
+    spawn_system_audio_watch(app.clone(), session.clone());
 
     // Spawn background device event processor (mic-disconnect fallback).
     if let Some(receiver) = device_event_receiver {

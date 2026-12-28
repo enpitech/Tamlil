@@ -845,6 +845,12 @@ impl AudioPipeline {
                     // STEP 1: Add raw audio to ring buffer for mixing
                     // Microphone audio is already normalized at capture level (AudioCapture)
                     // System audio remains raw
+                    if chunk.device_type == DeviceType::System
+                        && !self.state.system_signal_seen()
+                        && chunk.data.iter().any(|s| s.abs() > 1e-4)
+                    {
+                        self.state.note_system_signal();
+                    }
                     self.ring_buffer.add_samples(chunk.device_type.clone(), chunk.data);
 
                     // STEP 2: Mix audio in fixed windows when both streams have sufficient data
@@ -1130,5 +1136,110 @@ mod tests {
         // uninterrupted speech. Batch import/retranscription use 2000ms.
         // See #679 and #756.
         assert_eq!(VAD_REDEMPTION_TIME_MS, 500);
+    }
+}
+
+#[cfg(test)]
+mod split_stream_tests {
+    use super::*;
+    use super::super::recording_state::DeviceType;
+
+    fn speech_like(seconds: f32, rate: u32, seed: f32, on: impl Fn(f32) -> bool) -> Vec<f32> {
+        let n = (seconds * rate as f32) as usize;
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                if !on(t) {
+                    return 0.0;
+                }
+                let syllable = ((t * 4.0).fract() * std::f32::consts::PI).sin().max(0.0);
+                let f0 = 120.0 + seed * 30.0 + 40.0 * ((t * 4.0).floor() * 1.7 + seed).sin();
+                let mut v = 0.0;
+                for k in 1..=25 {
+                    let f = f0 * k as f32;
+                    let formant = (-((f - 600.0) / 250.0).powi(2)).exp()
+                        + 0.6 * (-((f - 1500.0) / 300.0).powi(2)).exp()
+                        + 0.3 * (-((f - 2500.0) / 400.0).powi(2)).exp();
+                    v += (formant + 0.05) / k as f32 * (2.0 * std::f32::consts::PI * f * t).sin();
+                }
+                0.25 * syllable * v
+            })
+            .collect()
+    }
+
+    /// The whole pipeline: raw microphone and system chunks in, tagged speech
+    /// segments out. The remote side (system audio) must be transcribed.
+    #[tokio::test]
+    async fn system_audio_reaches_transcription_on_its_own_stream() {
+        if crate::ensure_onnx_runtime_available().is_err() {
+            eprintln!("onnx runtime unavailable; skipping");
+            return;
+        }
+        let rate = 48_000u32;
+        let remote = speech_like(14.0, rate, 0.0, |t| (1.0..4.0).contains(&t) || (9.0..12.0).contains(&t));
+        let own = speech_like(14.0, rate, 1.7, |t| (5.0..8.0).contains(&t));
+
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let (tx_tx, mut tx_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let state = RecordingState::new();
+        let pipeline = AudioPipeline::new(
+            audio_rx,
+            tx_tx,
+            state.clone(),
+            0,
+            rate,
+            "mic".into(),
+            super::super::device_detection::InputDeviceKind::Unknown,
+            "system".into(),
+            super::super::device_detection::InputDeviceKind::Unknown,
+        )
+        .expect("pipeline");
+        let run = tokio::spawn(pipeline.run());
+
+        // 100 ms chunks, the microphone a little ahead of the system stream as in a real capture
+        let piece = (rate / 10) as usize;
+        for (i, (m, s)) in own.chunks(piece).zip(remote.chunks(piece)).enumerate() {
+            let ts = i as f64 * 0.1;
+            audio_tx.send(AudioChunk { data: m.to_vec(), sample_rate: rate, timestamp: ts, chunk_id: i as u64 * 2, device_type: DeviceType::Microphone }).unwrap();
+            audio_tx.send(AudioChunk { data: s.to_vec(), sample_rate: rate, timestamp: ts, chunk_id: i as u64 * 2 + 1, device_type: DeviceType::System }).unwrap();
+        }
+        drop(audio_tx);
+        run.await.unwrap().unwrap();
+
+        let mut got: Vec<(DeviceType, f64, f64)> = Vec::new();
+        while let Ok(chunk) = tx_rx.try_recv() {
+            let secs = chunk.data.len() as f64 / chunk.sample_rate as f64;
+            got.push((chunk.device_type, (chunk.timestamp * 10.0).round() / 10.0, ((chunk.timestamp + secs) * 10.0).round() / 10.0));
+        }
+        let system: Vec<_> = got.iter().filter(|(d, _, _)| *d == DeviceType::System).collect();
+        let microphone: Vec<_> = got.iter().filter(|(d, _, _)| *d == DeviceType::Microphone).collect();
+        assert_eq!(system.len(), 2, "system segments: {:?}", got);
+        assert_eq!(microphone.len(), 1, "microphone segments: {:?}", got);
+        // Starts within a mixing window (600 ms) plus the detector's own onset lag
+        assert!((system[0].1 - 1.0).abs() < 1.0 && (system[1].1 - 9.0).abs() < 1.2, "{:?}", got);
+        assert!((microphone[0].1 - 5.0).abs() < 1.0, "{:?}", got);
+        assert!(state.system_signal_seen(), "system signal must be noted for the silence watch");
+    }
+
+    /// A system device that only delivers silence leaves the flag unset, which is what
+    /// the silence watch reports to the user.
+    #[tokio::test]
+    async fn silent_system_stream_is_noticed() {
+        if crate::ensure_onnx_runtime_available().is_err() {
+            return;
+        }
+        let rate = 48_000u32;
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let (tx_tx, _tx_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let state = RecordingState::new();
+        let pipeline = AudioPipeline::new(audio_rx, tx_tx, state.clone(), 0, rate, "mic".into(), super::super::device_detection::InputDeviceKind::Unknown, "system".into(), super::super::device_detection::InputDeviceKind::Unknown).unwrap();
+        let run = tokio::spawn(pipeline.run());
+        for i in 0..20u64 {
+            audio_tx.send(AudioChunk { data: vec![0.05; 4800], sample_rate: rate, timestamp: i as f64 * 0.1, chunk_id: i * 2, device_type: DeviceType::Microphone }).unwrap();
+            audio_tx.send(AudioChunk { data: vec![0.0; 4800], sample_rate: rate, timestamp: i as f64 * 0.1, chunk_id: i * 2 + 1, device_type: DeviceType::System }).unwrap();
+        }
+        drop(audio_tx);
+        run.await.unwrap().unwrap();
+        assert!(!state.system_signal_seen());
     }
 }

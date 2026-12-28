@@ -407,6 +407,15 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           toast.error('Video recording', { description: event.payload?.message });
         }))) return;
 
+        // The system device delivered nothing: the other side is not being transcribed
+        if (!(await register<{ message: string }>('system-audio-silent', (event) => {
+          toast.warning('System audio is not coming through', {
+            id: 'system-audio-silent',
+            description: event.payload?.message,
+            duration: 20000,
+          });
+        }))) return;
+
         if (!(await register<{ path: string }>('video-recording-finished', () => {
           setVideoActive(false);
           toast.success('Video saved');

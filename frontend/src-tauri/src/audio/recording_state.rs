@@ -121,6 +121,9 @@ pub struct RecordingState {
     // Pause time tracking
     pause_start: Mutex<Option<Instant>>,
     total_pause_duration: Mutex<std::time::Duration>,
+    /// Tamlil: the system stream delivered audible samples at least once (a system
+    /// device that stays silent, e.g. a stale macOS permission, is reported to the user)
+    system_signal_seen: AtomicBool,
 }
 
 impl RecordingState {
@@ -140,7 +143,17 @@ impl RecordingState {
             recording_start: Mutex::new(None),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
+            system_signal_seen: AtomicBool::new(false),
         })
+    }
+
+    /// Tamlil: the pipeline saw a system-audio chunk with signal in it
+    pub fn note_system_signal(&self) {
+        self.system_signal_seen.store(true, Ordering::SeqCst);
+    }
+
+    pub fn system_signal_seen(&self) -> bool {
+        self.system_signal_seen.load(Ordering::SeqCst)
     }
 
     // Recording control
@@ -402,6 +415,7 @@ impl Default for RecordingState {
             recording_start: Mutex::new(None),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
+            system_signal_seen: AtomicBool::new(false),
         }
     }
 }
