@@ -8,6 +8,7 @@ import { Eye, EyeOff, Lock, Unlock } from 'lucide-react';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
 import { SpeakerIdSettings } from './SpeakerIdSettings';
+import { DoublePassSettings } from './DoublePassSettings';
 
 
 export interface TranscriptModelProps {
@@ -221,6 +222,11 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                         </div>
                     )}
                 </div>
+            </div>
+
+            {/* Double pass (Tamlil) */}
+            <div className="mt-6">
+                <DoublePassSettings />
             </div>
 
             {/* Speaker identification (beta) */}

@@ -707,6 +707,8 @@ pub struct AudioPipeline {
     mixer: ProfessionalAudioMixer,
     // Recording sender for pre-mixed audio
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
+    /// Tamlil: feeds the double pass (mixed audio + live segment boundaries)
+    double_pass: Option<super::double_pass::Collector>,
     // Energy of the microphone and system streams since the last VAD segment was
     // emitted. Transcription chunks are tagged with the dominant source so speaker
     // identification can tell the local user from remote voices.
@@ -804,6 +806,7 @@ impl AudioPipeline {
             ring_buffer,
             mixer,
             recording_sender_for_mixed: None,  // Will be set by manager
+            double_pass: super::double_pass::take_collector(),
             segment_mic_energy: 0.0,
             segment_system_energy: 0.0,
         })
@@ -878,6 +881,9 @@ impl AudioPipeline {
                             // System audio at natural levels
                             // Previous 2x gain was causing excessive limiting/distortion
                             let mixed_with_gain = mixed_clean;
+                            if let Some(collector) = self.double_pass.as_mut() {
+                                collector.push_audio(&mixed_with_gain);
+                            }
 
                             // STEP 3: Send mixed audio for transcription (VAD + Whisper)
                             match self.vad_processor.process_audio(&mixed_with_gain) {
@@ -893,6 +899,9 @@ impl AudioPipeline {
                                         if segment.samples.len() >= 800 {  // Minimum 50ms at 16kHz - matches Parakeet capability
                                             info!("📤 Sending VAD segment: {:.1}ms, {} samples ({:?} dominant)",
                                                   duration_ms, segment.samples.len(), source);
+                                            if let Some(collector) = self.double_pass.as_mut() {
+                                                collector.on_segment(segment.start_timestamp_ms / 1000.0, segment.end_timestamp_ms / 1000.0, source.clone());
+                                            }
 
                                             let transcription_chunk = AudioChunk {
                                                 data: segment.samples,
@@ -916,6 +925,9 @@ impl AudioPipeline {
                                 Err(e) => {
                                     warn!("⚠️ VAD error: {}", e);
                                 }
+                            }
+                            if let Some(collector) = self.double_pass.as_mut() {
+                                collector.tick(self.vad_processor.in_speech());
                             }
 
                             // STEP 4: Send mixed audio for recording (WAV file)
@@ -945,6 +957,9 @@ impl AudioPipeline {
 
         // Flush any remaining VAD segments
         self.flush_remaining_audio()?;
+        if let Some(collector) = self.double_pass.take() {
+            collector.finish();
+        }
 
         info!("VAD-driven audio pipeline ended");
         Ok(())
@@ -963,13 +978,17 @@ impl AudioPipeline {
                     if segment.samples.len() >= 800 {
                         info!("📤 Sending final VAD segment to Whisper: {:.1}ms duration, {} samples",
                               duration_ms, segment.samples.len());
+                        let source = dominant_source(self.segment_mic_energy, self.segment_system_energy);
+                        if let Some(collector) = self.double_pass.as_mut() {
+                            collector.on_segment(segment.start_timestamp_ms / 1000.0, segment.end_timestamp_ms / 1000.0, source.clone());
+                        }
 
                         let transcription_chunk = AudioChunk {
                             data: segment.samples,
                             sample_rate: 16000,
                             timestamp: segment.start_timestamp_ms / 1000.0,
                             chunk_id: self.chunk_id_counter,
-                            device_type: dominant_source(self.segment_mic_energy, self.segment_system_energy),
+                            device_type: source,
                         };
 
                         if let Err(e) = self.transcription_sender.send(transcription_chunk) {

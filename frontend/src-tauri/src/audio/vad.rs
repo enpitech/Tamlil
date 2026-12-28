@@ -173,6 +173,11 @@ impl ContinuousVadProcessor {
         Ok(resampled)
     }
 
+    /// Whether the detector is inside a speech segment right now.
+    pub fn in_speech(&self) -> bool {
+        self.in_speech
+    }
+
     /// Flush any remaining audio and return final speech segments
     pub fn flush(&mut self) -> Result<Vec<SpeechSegment>> {
         debug!("VAD flush: in_speech={}, current_speech_len={}, buffer_len={}, speech_segments_queued={}",

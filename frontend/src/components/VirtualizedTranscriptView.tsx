@@ -77,6 +77,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     speaker,
     speakerIndex,
     onRenameSpeaker,
+    provisional = false,
 }: {
     id: string;
     timestamp: number;
@@ -87,8 +88,11 @@ const TranscriptSegment = memo(function TranscriptSegment({
     speaker?: string;
     speakerIndex?: number;
     onRenameSpeaker?: (index: number, currentLabel: string, name: string) => void;
+    /** Live line the double pass will still rewrite: drawn a little lighter */
+    provisional?: boolean;
 }) {
     const displayText = cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
+    const textClass = provisional ? 'text-base text-gray-500 leading-relaxed' : 'text-base text-gray-800 leading-relaxed';
 
     return (
         <div id={`segment-${id}`} className="mb-3">
@@ -117,10 +121,10 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     )}
                     {isStreaming ? (
                         <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
-                            <p dir="auto" className="text-base text-gray-800 leading-relaxed">{displayText}</p>
+                            <p dir="auto" className={textClass}>{displayText}</p>
                         </div>
                     ) : (
-                        <p dir="auto" className="text-base text-gray-800 leading-relaxed">{displayText}</p>
+                        <p dir="auto" className={textClass}>{displayText}</p>
                     )}
                 </div>
             </div>
@@ -318,6 +322,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         speaker={segment.speaker}
                                         speakerIndex={segment.speakerIndex}
                                         onRenameSpeaker={onRenameSpeaker}
+                                        provisional={segment.provisional}
                                     />
                                 </div>
                             );
@@ -377,6 +382,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         speaker={segment.speaker}
                                         speakerIndex={segment.speakerIndex}
                                         onRenameSpeaker={onRenameSpeaker}
+                                        provisional={segment.provisional}
                                     />
                                 </motion.div>
                             );

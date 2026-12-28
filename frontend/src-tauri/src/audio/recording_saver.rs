@@ -58,6 +58,8 @@ pub struct RecordingSaver {
     meeting_name: Option<String>,
     metadata: Option<MeetingMetadata>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
+    /// Tamlil: time ranges the double pass has rewritten; late live lines inside them are dropped
+    finalised_ranges: Arc<Mutex<Vec<(f64, f64)>>>,
     is_saving: Arc<Mutex<bool>>,
 }
 
@@ -69,6 +71,7 @@ impl RecordingSaver {
             meeting_name: None,
             metadata: None,
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
+            finalised_ranges: Arc::new(Mutex::new(Vec::new())),
             is_saving: Arc::new(Mutex::new(false)),
         }
     }
@@ -97,6 +100,11 @@ impl RecordingSaver {
     /// Add or update a structured transcript segment (upserts based on sequence_id)
     /// Also saves incrementally to disk
     pub fn add_transcript_segment(&self, segment: TranscriptSegment) {
+        if self.is_finalised(segment.audio_start_time) {
+            info!("Dropping live segment {} at {:.1}s: the double pass already rewrote that range",
+                  segment.id, segment.audio_start_time);
+            return;
+        }
         if let Ok(mut segments) = self.transcript_segments.lock() {
             // Check if segment with same sequence_id exists (update it)
             if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
@@ -455,6 +463,9 @@ impl RecordingSaver {
         if let Ok(mut segments) = self.transcript_segments.lock() {
             segments.clear();
         }
+        if let Ok(mut ranges) = self.finalised_ranges.lock() {
+            ranges.clear();
+        }
 
         Ok(Some(final_audio_path.to_string_lossy().to_string()))
     }
@@ -489,6 +500,44 @@ impl RecordingSaver {
         }
     }
 
+    fn is_finalised(&self, at: f64) -> bool {
+        self.finalised_ranges
+            .lock()
+            .map(|r| r.iter().any(|(s, e)| at >= *s && at < *e))
+            .unwrap_or(false)
+    }
+
+    /// Tamlil: the double pass rewrote `[start, end)`. Lines that start in that range
+    /// are replaced by `lines`; later live lines in it are ignored. Returns how many
+    /// lines were removed.
+    pub fn replace_range(&self, start: f64, end: f64, lines: Vec<TranscriptSegment>) -> usize {
+        if let Ok(mut ranges) = self.finalised_ranges.lock() {
+            ranges.push((start, end));
+        }
+        let removed = match self.transcript_segments.lock() {
+            Ok(mut segments) => {
+                let before = segments.len();
+                segments.retain(|s| !(s.audio_start_time >= start && s.audio_start_time < end));
+                let removed = before - segments.len();
+                segments.extend(lines);
+                segments.sort_by(|a, b| {
+                    a.audio_start_time
+                        .partial_cmp(&b.audio_start_time)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.sequence_id.cmp(&b.sequence_id))
+                });
+                removed
+            }
+            Err(_) => 0,
+        };
+        if let Some(folder) = &self.meeting_folder {
+            if let Err(e) = self.write_transcripts_json(folder) {
+                warn!("Failed to write transcripts after the double pass: {}", e);
+            }
+        }
+        removed
+    }
+
     /// Get accumulated transcript segments (for reload sync)
     pub fn get_transcript_segments(&self) -> Vec<TranscriptSegment> {
         if let Ok(segments) = self.transcript_segments.lock() {
@@ -507,5 +556,44 @@ impl RecordingSaver {
 impl Default for RecordingSaver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod double_pass_tests {
+    use super::*;
+
+    fn line(seq: u64, start: f64, text: &str) -> TranscriptSegment {
+        TranscriptSegment {
+            id: format!("seg_{}", seq),
+            text: text.to_string(),
+            audio_start_time: start,
+            audio_end_time: start + 2.0,
+            duration: 2.0,
+            display_time: "[00:00]".to_string(),
+            confidence: 0.9,
+            sequence_id: seq,
+            speaker: None,
+            speaker_index: None,
+        }
+    }
+
+    #[test]
+    fn replace_range_swaps_lines_and_ignores_late_live_ones() {
+        let saver = RecordingSaver::new();
+        for (seq, start) in [(1, 1.0), (2, 4.0), (3, 7.0), (4, 12.0)] {
+            saver.add_transcript_segment(line(seq, start, "live"));
+        }
+        let removed = saver.replace_range(0.0, 10.0, vec![line(10, 0.5, "second pass"), line(11, 6.0, "second pass")]);
+        assert_eq!(removed, 3);
+        let texts: Vec<(f64, String)> = saver.get_transcript_segments().into_iter().map(|s| (s.audio_start_time, s.text)).collect();
+        assert_eq!(texts, vec![(0.5, "second pass".into()), (6.0, "second pass".into()), (12.0, "live".into())]);
+
+        // A live line for the rewritten range that arrives late is stale
+        saver.add_transcript_segment(line(5, 8.0, "late live"));
+        assert_eq!(saver.get_transcript_segments().len(), 3);
+        // but lines after the range are still welcome
+        saver.add_transcript_segment(line(6, 15.0, "live"));
+        assert_eq!(saver.get_transcript_segments().len(), 4);
     }
 }

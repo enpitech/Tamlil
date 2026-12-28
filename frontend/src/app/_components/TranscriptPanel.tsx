@@ -32,7 +32,7 @@ export function TranscriptPanel({
   showModal
 }: TranscriptPanelProps) {
   // Contexts
-  const { transcripts, transcriptContainerRef, copyTranscript, renameSpeaker } = useTranscripts();
+  const { transcripts, transcriptContainerRef, copyTranscript, renameSpeaker, doublePassActive } = useTranscripts();
   const { transcriptModelConfig } = useConfig();
   const { isRecording, isPaused } = useRecordingState();
   const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = usePermissionCheck();
@@ -48,8 +48,9 @@ export function TranscriptPanel({
       confidence: t.confidence,
       speaker: t.speaker,
       speakerIndex: t.speaker_index,
+      provisional: doublePassActive && t.pass !== 2,
     })),
-    [transcripts]
+    [transcripts, doublePassActive]
   );
 
   const handleRenameSpeaker = (index: number, _currentLabel: string, name: string) => {

@@ -406,10 +406,14 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     });
 
     // Start recording with resolved devices (replaces start_recording_with_defaults_and_auto_save call)
+    crate::audio::double_pass::prepare(&app, 48000);
     let transcription_receiver = manager
         .start_recording(microphone_device, system_device, auto_save)
         .await
-        .map_err(|error| map_recording_start_error(&app, error))?;
+        .map_err(|error| {
+            crate::audio::double_pass::abort();
+            map_recording_start_error(&app, error)
+        })?;
     crate::video_recording::on_recording_started(&app, manager.get_meeting_folder());
 
     // Take the device event receiver BEFORE storing manager globally.
@@ -600,10 +604,14 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     });
 
     // Start recording with specified devices and auto_save setting
+    crate::audio::double_pass::prepare(&app, 48000);
     let transcription_receiver = manager
         .start_recording(mic_device, system_device, auto_save)
         .await
-        .map_err(|error| map_recording_start_error(&app, error))?;
+        .map_err(|error| {
+            crate::audio::double_pass::abort();
+            map_recording_start_error(&app, error)
+        })?;
     crate::video_recording::on_recording_started(&app, manager.get_meeting_folder());
 
     // Take the device event receiver BEFORE storing manager globally.
@@ -827,6 +835,9 @@ pub async fn stop_recording<R: Runtime>(
     } else {
         info!("ℹ️ No transcription task found to wait for");
     }
+
+    // Step 2.5 (Tamlil): the double pass refines the sections still waiting, the tail included
+    crate::audio::double_pass::finish(&app).await;
 
     // Step 3: Now safely unload Whisper model after ALL chunks are processed
     let _ = app.emit(
@@ -1157,6 +1168,14 @@ pub fn relabel_saved_speaker(index: u32, label: &str) {
         if let Some(manager) = guard.as_ref() {
             manager.relabel_speaker(index, label);
         }
+    }
+}
+
+/// Tamlil: the double pass rewrote `[start, end)` of the current recording's transcript
+pub fn replace_transcript_range(start: f64, end: f64, lines: Vec<crate::audio::recording_saver::TranscriptSegment>) -> usize {
+    match RECORDING_MANAGER.lock() {
+        Ok(guard) => guard.as_ref().map(|m| m.replace_transcript_range(start, end, lines)).unwrap_or(0),
+        Err(_) => 0,
     }
 }
 

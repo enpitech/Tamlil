@@ -23,6 +23,8 @@ interface TranscriptContextType {
   markMeetingAsSaved: () => Promise<void>;
   /** Apply a new label to every line of a speaker index (live view). */
   renameSpeaker: (index: number, name: string) => void;
+  /** The double pass is refining this recording (first-pass lines are provisional). */
+  doublePassActive: boolean;
 }
 
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
@@ -31,6 +33,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   const [transcripts, setTranscripts] = useState<Transcript[]>([]);
   const [meetingTitle, setMeetingTitle] = useState('+ New Call');
   const [currentMeetingId, setCurrentMeetingId] = useState<string | null>(null);
+  const [doublePassActive, setDoublePassActive] = useState(false);
+  // Time ranges the double pass has rewritten: a live line arriving late for one of them is stale
+  const replacedRangesRef = useRef<Array<{ start: number; end: number }>>([]);
 
   // Recording state context - provides backend-synced state
   const recordingState = useRecordingState();
@@ -304,6 +309,10 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             console.log('🚫 MAIN LISTENER: Duplicate sequence_id, skipping buffer:', update.sequence_id);
             return;
           }
+          if (replacedRangesRef.current.some((r) => update.audio_start_time >= r.start && update.audio_start_time < r.end)) {
+            console.log('🚫 MAIN LISTENER: Live line inside a range the double pass already rewrote, skipping:', update.sequence_id);
+            return;
+          }
 
           // Create transcript for buffer with NEW timestamp fields
           const newTranscript: Transcript = {
@@ -531,9 +540,57 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     return () => { if (unlisten) unlisten(); };
   }, [renameSpeaker]);
 
+  // Double pass: a section was re-transcribed with longer context; swap its lines in
+  useEffect(() => {
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
+    listen<{ start: number; end: number; segments: TranscriptUpdate[] }>('transcript-replaced', (event) => {
+      const { start, end, segments } = event.payload;
+      replacedRangesRef.current.push({ start, end });
+      const fresh: Transcript[] = segments.map((u, i) => ({
+        id: `${Date.now()}-dp-${u.sequence_id}-${i}`,
+        text: u.text,
+        timestamp: u.timestamp,
+        sequence_id: u.sequence_id,
+        chunk_start_time: u.chunk_start_time,
+        is_partial: false,
+        confidence: u.confidence,
+        audio_start_time: u.audio_start_time,
+        audio_end_time: u.audio_end_time,
+        duration: u.duration,
+        speaker: u.speaker,
+        speaker_index: u.speaker_index,
+        pass: 2,
+      }));
+      setTranscripts((prev) => {
+        const kept = prev.filter((t) => {
+          const at = t.audio_start_time ?? t.chunk_start_time ?? 0;
+          return !(at >= start && at < end);
+        });
+        return [...kept, ...fresh].sort((a, b) => {
+          const d = (a.audio_start_time ?? a.chunk_start_time ?? 0) - (b.audio_start_time ?? b.chunk_start_time ?? 0);
+          return d !== 0 ? d : (a.sequence_id || 0) - (b.sequence_id || 0);
+        });
+      });
+    }).then((fn) => { if (cancelled) fn(); else unlisteners.push(fn); });
+    listen<{ phase: string; sections_done: number; sections_queued: number }>('double-pass-progress', (event) => {
+      if (event.payload.phase === 'done') return;
+      setDoublePassActive(true);
+      if (event.payload.phase === 'tail') {
+        toast.info('Second pass: refining the last part of the transcript…', { id: 'double-pass-tail' });
+      }
+    }).then((fn) => { if (cancelled) fn(); else unlisteners.push(fn); });
+    recordingService.onRecordingStarted(() => {
+      replacedRangesRef.current = [];
+      setDoublePassActive(false);
+    }).then((fn) => { if (cancelled) fn(); else unlisteners.push(fn); });
+    return () => { cancelled = true; unlisteners.forEach((fn) => fn()); };
+  }, []);
+
   const value: TranscriptContextType = {
     transcripts,
     renameSpeaker,
+    doublePassActive,
     transcriptsRef,
     addTranscript,
     copyTranscript,

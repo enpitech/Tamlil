@@ -14,6 +14,12 @@ use tauri::{AppHandle, Emitter, Runtime};
 // Sequence counter for transcript updates
 static SEQUENCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Tamlil: the next transcript sequence id, shared with the double pass so its
+/// lines sort with the live ones.
+pub fn next_sequence_id() -> u64 {
+    SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst)
+}
+
 // Speech detection flag - reset per recording session
 static SPEECH_DETECTED_EMITTED: AtomicBool = AtomicBool::new(false);
 
@@ -75,6 +81,7 @@ pub fn start_transcription_task<R: Runtime>(
                 return;
             }
         };
+        crate::audio::double_pass::set_live_engine(&transcription_engine);
 
         // Create parallel workers for faster processing while preserving ALL chunks
         const NUM_WORKERS: usize = 1; // Serial processing ensures transcripts emit in chronological order
@@ -151,6 +158,7 @@ pub fn start_transcription_task<R: Runtime>(
                                     language_router.observe(&chunk, &engine_clone, &app_clone).await
                                 {
                                     engine_clone = new_engine;
+                                    crate::audio::double_pass::set_live_engine(&engine_clone);
                                 }
                                 if language_router.pending() {
                                     held.push(chunk);
@@ -213,6 +221,7 @@ pub fn start_transcription_task<R: Runtime>(
                                 warn!("⚠️ Worker {}: Model unloaded, but continuing to preserve chunk {}", worker_id, chunk.chunk_id);
                                 // Still count as completed even if we can't process
                                 chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
+                                crate::audio::double_pass::live_done();
                                 continue;
                             }
 
@@ -329,11 +338,13 @@ pub fn start_transcription_task<R: Runtime>(
                                             // Skip silently, this is expected for very short chunks
                                             info!("Worker {}: {}", worker_id, e);
                                             chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
+                                            crate::audio::double_pass::live_done();
                                             continue;
                                         }
                                         TranscriptionError::ModelNotLoaded => {
                                             warn!("Worker {}: Model unloaded during transcription", worker_id);
                                             chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
+                                            crate::audio::double_pass::live_done();
                                             continue;
                                         }
                                         _ => {
@@ -347,6 +358,7 @@ pub fn start_transcription_task<R: Runtime>(
                             // Mark chunk as completed
                             let completed =
                                 chunks_completed_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                            crate::audio::double_pass::live_done();
                             let queued = chunks_queued_clone.load(Ordering::SeqCst);
 
                             // PERFORMANCE: Only log progress every 5th chunk to reduce I/O overhead
@@ -387,6 +399,7 @@ pub fn start_transcription_task<R: Runtime>(
         let mut receiver = transcription_receiver;
         while let Some(chunk) = receiver.recv().await {
             let queued = chunks_queued.fetch_add(1, Ordering::SeqCst) + 1;
+            crate::audio::double_pass::live_queued();
             info!(
                 "📥 Dispatching chunk {} to workers (total queued: {})",
                 chunk.chunk_id, queued

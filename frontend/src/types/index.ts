@@ -20,6 +20,8 @@ export interface Transcript {
   speaker?: string;
   /** Stable per-recording speaker index (drives the avatar) */
   speaker_index?: number;
+  /** 2 when the line came from the double pass (re-transcribed with longer context) */
+  pass?: number;
 }
 
 export interface TranscriptUpdate {
@@ -149,4 +151,6 @@ export interface TranscriptSegmentData {
   confidence?: number;
   speaker?: string;
   speakerIndex?: number;
+  /** A live line the double pass has not rewritten yet (drawn a little lighter) */
+  provisional?: boolean;
 }

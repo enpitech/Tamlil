@@ -524,6 +524,11 @@ impl RecordingManager {
         self.recording_saver.relabel_speaker(index, label);
     }
 
+    /// Tamlil: the double pass rewrote a time range of the transcript
+    pub fn replace_transcript_range(&self, start: f64, end: f64, lines: Vec<super::recording_saver::TranscriptSegment>) -> usize {
+        self.recording_saver.replace_range(start, end, lines)
+    }
+
     /// Add a transcript chunk to be saved later (legacy method)
     pub fn add_transcript_chunk(&self, text: String) {
         self.recording_saver.add_transcript_chunk(text);
