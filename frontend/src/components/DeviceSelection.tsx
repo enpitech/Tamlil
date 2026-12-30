@@ -430,6 +430,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
       {/* Info text */}
       <div className="text-xs text-gray-500 space-y-1">
         <p>• <strong>Microphone:</strong> Records your voice and ambient sound</p>
+        {isMac && <p>• <strong>Bluetooth headphones:</strong> With Default Microphone, the Mac&apos;s own microphone records you, so the headphones keep their full sound quality. If a call is already using the headphones&apos; microphone, that one is used.</p>}
         <p>• <strong>System Audio:</strong> {isMac ? 'Everything your Mac plays is recorded, on any speaker or headphones' : 'Records computer audio (music, calls, etc.)'}</p>
         {isMonitoring && (
           <p>• <strong>Mic Levels:</strong> Green = good, Yellow = loud, Red = too loud</p>

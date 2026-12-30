@@ -261,6 +261,7 @@ fn resolve_mic_or_default<R: Runtime>(
 
     match default_input_device() {
         Ok(device) => {
+            let device = super::mic_choice::for_recording(device);
             info!("✅ Using default microphone: '{}'", device.name);
             if requested_specific {
                 // Tell the user their selected mic wasn't available and which
