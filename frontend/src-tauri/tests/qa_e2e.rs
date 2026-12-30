@@ -580,13 +580,17 @@ async fn qa_zipformer_per_clip() {
 
 /// A saved recording through the live path: the mix in 600 ms windows, speech
 /// detection with the length limit, whisper with the live settings, the filter for
-/// invented lines. `TAMLIL_QA_RECORDING` is 48 kHz mono f32le
+/// invented lines, and speaker labels when `TAMLIL_QA_SPEAKER_MODEL` is set.
+/// `TAMLIL_QA_RECORDING` is 48 kHz mono f32le
 /// (`ffmpeg -i audio.mp4 -ac 1 -ar 48000 -f f32le out.f32`).
 #[tokio::test]
 #[ignore]
 async fn qa_recording_live_path() {
     use app_lib::audio::{invented_lines::is_invented, mixed_stream::MixedStream};
-    let path = env_path("TAMLIL_QA_RECORDING").expect("TAMLIL_QA_RECORDING");
+    let Some(path) = env_path("TAMLIL_QA_RECORDING") else {
+        eprintln!("skipped: TAMLIL_QA_RECORDING is not set");
+        return;
+    };
     let audio: Vec<f32> = fs::read(path)
         .expect("recording")
         .chunks_exact(4)
@@ -608,6 +612,8 @@ async fn qa_recording_live_path() {
 
     let model = std::env::var("TAMLIL_QA_RECORDING_MODEL").unwrap_or_else(|_| HEBREW_MODEL.to_string());
     let engine = whisper_with(&model).await;
+    let mut speakers = env_path("TAMLIL_QA_SPEAKER_MODEL")
+        .map(|p| app_lib::speaker_id::FileSpeakers::with_engine(SpeakerEngine::load(&p).expect("speaker model").into()));
     let mut out = String::new();
     let (mut spent, mut invented, mut words) = (0.0f32, 0usize, 0usize);
     for s in &segments {
@@ -621,8 +627,9 @@ async fn qa_recording_live_path() {
         let dropped = is_invented(&text, Some(confidence), seconds);
         invented += dropped as usize;
         words += if dropped { 0 } else { text.split_whitespace().count() };
+        let speaker = speakers.as_mut().filter(|_| !dropped).and_then(|t| t.label(&s.samples)).unwrap_or_default();
         out += &format!(
-            "{:6.1}-{:6.1} ({:4.1}s) {:.2}{} {}\n",
+            "{:6.1}-{:6.1} ({:4.1}s) {:.2}{} {speaker}: {}\n",
             s.start_timestamp_ms / 1000.0,
             s.end_timestamp_ms / 1000.0,
             seconds,
@@ -650,9 +657,12 @@ async fn qa_noise_suppression() {
     use app_lib::audio::{invented_lines::is_invented, mixed_stream::MixedStream};
     const LEAD: usize = 10 * 48_000; // speech-free start: anything transcribed there is made up
 
+    let Some(clips) = std::env::var("TAMLIL_QA_NOISE_CLIPS").ok().filter(|v| !v.is_empty()) else {
+        eprintln!("skipped: TAMLIL_QA_NOISE_CLIPS is not set");
+        return;
+    };
     let model = std::env::var("TAMLIL_QA_RECORDING_MODEL").unwrap_or_else(|_| HEBREW_MODEL.to_string());
     let engine = whisper_with(&model).await;
-    let clips = std::env::var("TAMLIL_QA_NOISE_CLIPS").expect("TAMLIL_QA_NOISE_CLIPS");
     let mut out = String::from("| clip | noise | suppression | words changed | words | words in the speech-free start |\n|---|---|---|---|---|---|\n");
     for (c, path) in clips.split(',').enumerate() {
         let mut clip = vec![0.0f32; LEAD];

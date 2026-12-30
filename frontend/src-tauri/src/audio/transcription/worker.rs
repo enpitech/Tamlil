@@ -139,20 +139,29 @@ pub fn start_transcription_task<R: Runtime>(
 
                 // Chunks waiting for the language decision (see LanguageRouter)
                 let mut held: Vec<AudioChunk> = Vec::new();
+                let mut hold = HoldLimit::default();
 
                 loop {
                     // Try to get a chunk to process
-                    let chunk = {
+                    let received = {
                         let mut receiver = work_receiver_clone.lock().await;
-                        receiver.recv().await
+                        next_before(&mut receiver, hold.deadline()).await
                     };
 
-                    let batch: Vec<AudioChunk> = match chunk {
-                        Some(chunk) => {
+                    let batch: Vec<AudioChunk> = match received {
+                        Received::TimedOut => {
+                            info!("🌐 Language still unknown: showing what was said with the current model");
+                            hold.release();
+                            std::mem::take(&mut held)
+                        }
+                        Received::Chunk(chunk) => {
                             // Language identification + model routing on the first seconds of
                             // speech. Chunks are held until the language is known, so the opening
                             // seconds are transcribed by the routed model rather than the global one
                             // (at most DETECTION_MAX_SECS of audio, then detection gives up).
+                            // They wait at most DETECTION_MAX_HOLD: someone who says two words and
+                            // pauses must see them. After that, lines go out with the current
+                            // engine while identification keeps collecting speech.
                             if language_router.pending() {
                                 if let Some(new_engine) =
                                     language_router.observe(&chunk, &engine_clone, &app_clone).await
@@ -160,16 +169,18 @@ pub fn start_transcription_task<R: Runtime>(
                                     engine_clone = new_engine;
                                     crate::audio::double_pass::set_live_engine(&engine_clone);
                                 }
-                                if language_router.pending() {
+                                if language_router.pending() && hold.start() {
                                     held.push(chunk);
                                     continue;
                                 }
                             }
+                            hold.release();
                             let mut batch = std::mem::take(&mut held);
                             batch.push(chunk);
                             batch
                         }
-                        None => {
+                        Received::Closed => {
+                            hold.release();
                             if !held.is_empty() {
                                 // The stream ended before the language was decided: transcribe
                                 // what was held with the current engine.
@@ -481,8 +492,56 @@ pub fn start_transcription_task<R: Runtime>(
     })
 }
 
-/// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
-/// Returns: (text, confidence Option, is_partial)
+/// How long early speech may wait for the language decision. The wait starts with the
+/// first held chunk and happens once per recording.
+#[derive(Default)]
+struct HoldLimit {
+    since: Option<tokio::time::Instant>,
+    released: bool,
+}
+
+impl HoldLimit {
+    /// Whether a chunk may (still) be held; starts the clock on the first one.
+    fn start(&mut self) -> bool {
+        if self.released {
+            return false;
+        }
+        let since = *self.since.get_or_insert_with(tokio::time::Instant::now);
+        since.elapsed() < crate::language_routing::session::DETECTION_MAX_HOLD
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.since
+            .filter(|_| !self.released)
+            .map(|since| since + crate::language_routing::session::DETECTION_MAX_HOLD)
+    }
+
+    fn release(&mut self) {
+        self.released = true;
+    }
+}
+
+enum Received<T> {
+    Chunk(T),
+    TimedOut,
+    Closed,
+}
+
+/// The next chunk, or `TimedOut` when none arrives before the deadline.
+async fn next_before<T>(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
+    deadline: Option<tokio::time::Instant>,
+) -> Received<T> {
+    let next = match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, receiver.recv()).await {
+            Ok(next) => next,
+            Err(_) => return Received::TimedOut,
+        },
+        None => receiver.recv().await,
+    };
+    next.map_or(Received::Closed, Received::Chunk)
+}
+
 /// Collects early speech, identifies its language and swaps the transcription
 /// engine according to the configured language routes.
 struct LanguageRouter {
@@ -645,6 +704,8 @@ async fn detect_language_with_available_whisper(
     crate::language_routing::session::identify_language(whisper, audio, preferred_models).await
 }
 
+/// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
+/// Returns: (text, confidence Option, is_partial)
 async fn transcribe_chunk_with_provider<R: Runtime>(
     engine: &TranscriptionEngine,
     chunk: AudioChunk,
@@ -852,5 +913,35 @@ fn format_recording_time(seconds: f64) -> String {
         fn drops_empty_and_whitespace_only() {
             assert!(!should_emit_transcript(""));
             assert!(!should_emit_transcript("   "));
+        }
+
+        #[tokio::test]
+        async fn first_words_do_not_wait_for_more_speech() {
+            use std::time::Duration;
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<u8>();
+            sender.send(1).unwrap();
+            let soon = Some(tokio::time::Instant::now() + Duration::from_millis(30));
+            assert!(matches!(next_before(&mut receiver, soon).await, Received::Chunk(1)));
+            // Silence after the first words: the wait ends by itself
+            assert!(matches!(next_before(&mut receiver, soon).await, Received::TimedOut));
+            // and nothing sent later is lost
+            sender.send(2).unwrap();
+            assert!(matches!(next_before(&mut receiver, None).await, Received::Chunk(2)));
+            drop(sender);
+            assert!(matches!(next_before(&mut receiver, None).await, Received::Closed));
+        }
+
+        #[test]
+        fn speech_is_held_once_and_not_for_long() {
+            let mut hold = HoldLimit::default();
+            assert!(hold.deadline().is_none(), "nothing is waiting yet");
+            assert!(hold.start());
+            assert!(hold.deadline().is_some());
+            hold.release();
+            assert!(!hold.start() && hold.deadline().is_none(), "held a second time");
+
+            let limit = crate::language_routing::session::DETECTION_MAX_HOLD;
+            let mut late = HoldLimit { since: tokio::time::Instant::now().checked_sub(limit), released: false };
+            assert!(!late.start(), "held past the limit");
         }
     }

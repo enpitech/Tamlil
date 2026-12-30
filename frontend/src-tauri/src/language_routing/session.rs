@@ -14,6 +14,8 @@ static DETECTED_LANGUAGE: RwLock<Option<String>> = RwLock::new(None);
 
 /// Minimum seconds of speech to collect before running language identification.
 pub const DETECTION_WINDOW_SECS: f32 = 8.0;
+/// Longest time early speech waits for the decision before it is shown anyway.
+pub const DETECTION_MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(4);
 /// Give up on detection after this much speech without a confident result.
 pub const DETECTION_MAX_SECS: f32 = 30.0;
 /// Minimum whisper language probability to act on.
