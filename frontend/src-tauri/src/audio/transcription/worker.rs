@@ -31,6 +31,31 @@ pub fn reset_speech_detected_flag() {
 
 /// Returns true if the transcript text is non-trivial and should be emitted.
 /// Filters empty/whitespace-only text; no confidence gating is applied.
+/// A live chunk cut where the voice changes (one chunk when it does not).
+fn split_chunk_by_voice(chunk: AudioChunk) -> Vec<AudioChunk> {
+    if chunk.sample_rate != 16_000 {
+        return vec![chunk];
+    }
+    let AudioChunk { data, sample_rate, timestamp, chunk_id, device_type } = chunk;
+    let seconds = data.len() as f64 / sample_rate as f64;
+    let segment = crate::audio::vad::SpeechSegment {
+        samples: data,
+        start_timestamp_ms: timestamp * 1000.0,
+        end_timestamp_ms: (timestamp + seconds) * 1000.0,
+        confidence: 1.0,
+    };
+    crate::speaker_id::split_by_voice(vec![segment])
+        .into_iter()
+        .map(|s| AudioChunk {
+            data: s.samples,
+            sample_rate,
+            timestamp: s.start_timestamp_ms / 1000.0,
+            chunk_id,
+            device_type: device_type.clone(),
+        })
+        .collect()
+}
+
 fn should_emit_transcript(text: &str) -> bool {
     !text.trim().is_empty()
 }
@@ -212,6 +237,23 @@ pub fn start_transcription_task<R: Runtime>(
                             }
                         }
                     };
+
+                    // One person per line. The extra pieces count as queued chunks, so that
+                    // the end-of-recording bookkeeping still adds up.
+                    let received = batch.len();
+                    let unsplit = batch.clone();
+                    let batch = tokio::task::spawn_blocking(move || {
+                        batch.into_iter().flat_map(split_chunk_by_voice).collect::<Vec<_>>()
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        error!("Splitting by voice failed: {}", e);
+                        unsplit
+                    });
+                    for _ in received..batch.len() {
+                        chunks_queued_clone.fetch_add(1, Ordering::SeqCst);
+                        crate::audio::double_pass::live_queued();
+                    }
 
                     for chunk in batch {
                             // PERFORMANCE OPTIMIZATION: Reduce logging in hot path

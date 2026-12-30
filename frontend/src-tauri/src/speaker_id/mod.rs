@@ -18,6 +18,7 @@
 pub mod commands;
 pub mod fbank;
 pub mod profiles;
+pub mod voice_split;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +33,7 @@ use ort::session::Session;
 use ort::value::TensorRef;
 use serde::Serialize;
 
+use crate::audio::vad::SpeechSegment;
 use crate::audio::RecordingDeviceType as DeviceType;
 
 /// WeSpeaker CAM++ (VoxCeleb, large-margin fine-tuned), Apache-2.0, 28 MB.
@@ -43,21 +45,36 @@ pub const MODEL_BYTES: u64 = 29_292_449;
 /// Cosine similarity needed to join an existing speaker. Same-speaker clips of a
 /// few seconds typically score 0.5-0.8 with CAM++, different speakers 0.0-0.3.
 const SAME_SPEAKER_THRESHOLD: f32 = 0.45;
+/// The same with enough speech on both sides. Measured on a 48-minute call with five
+/// people: clips of 6 s and more score 0.8-0.94 against their own speaker and mostly
+/// 0.4-0.6, at times 0.7, against somebody else.
+const SAME_SPEAKER_THRESHOLD_LONG: f32 = 0.65;
+const LONG_SECONDS: f32 = 6.0;
 /// Shorter chunks are too unreliable to open a new speaker; they attach to the
 /// closest existing one (or the previous speaker when nothing is close) unless
 /// they are clearly nobody we know (see `CLEARLY_NEW_THRESHOLD`).
-const MIN_SECONDS_FOR_NEW_SPEAKER: f32 = 2.5;
+const MIN_SECONDS_FOR_NEW_SPEAKER: f32 = 3.0;
 /// A chunk at least this long may open a new speaker when its similarity to
-/// every known voice is below `CLEARLY_NEW_THRESHOLD` (different speakers score
-/// 0.0-0.3 on CAM++; same speaker rarely below 0.4).
+/// every known voice is below `CLEARLY_NEW_THRESHOLD`. Two seconds of a known
+/// speaker can score as little as 0.2.
 const MIN_SECONDS_FOR_CLEARLY_NEW: f32 = 1.2;
-const CLEARLY_NEW_THRESHOLD: f32 = 0.25;
+const CLEARLY_NEW_THRESHOLD: f32 = 0.15;
 /// Hard cap so noise cannot create endless speakers.
 const MAX_SPEAKERS: usize = 12;
 /// Similarity needed to label a voice with a remembered (named) profile.
 /// Calibration on FLEURS (qa/embed_reference.py): same speaker 0.55-0.89 between
 /// halves of one clip, different speakers at most 0.31.
 const PROFILE_MATCH_THRESHOLD: f32 = 0.5;
+/// The next closest person must be at least this much less similar; a voice that
+/// resembles two people stays "Speaker N" rather than getting the wrong name.
+const PROFILE_MARGIN: f32 = 0.1;
+/// A clip this similar to one remembered person, and this much less to anyone else,
+/// is that person even when a cluster of this recording is close enough to take it.
+const CERTAIN_PROFILE: f32 = 0.7;
+const CERTAIN_MARGIN: f32 = 0.2;
+/// A clip moves a speaker's centroid only when the next closest speaker is at least
+/// this much less similar, so that clusters do not grow towards each other.
+const CENTROID_MARGIN: f32 = 0.1;
 /// Re-check unnamed speakers against remembered voices once their centroid
 /// has this many clips (early guesses are noisy).
 const PROFILE_RECHECK_AT: &[u32] = &[3, 6, 12];
@@ -295,6 +312,21 @@ pub fn identify(audio_16k: &[f32], device: DeviceType) -> Option<SpeakerLabel> {
     Some(tracker.assign(&embedding, device, seconds))
 }
 
+/// Cut each segment (16 kHz) where the voice changes, so a line holds one person.
+/// Segments come back unchanged when speaker identification is off.
+pub fn split_by_voice(segments: Vec<SpeechSegment>) -> Vec<SpeechSegment> {
+    if !is_active() {
+        return segments;
+    }
+    match engine() {
+        Ok(engine) => segments.into_iter().flat_map(|s| engine.split(s)).collect(),
+        Err(e) => {
+            log::warn!("Lines are not split by voice: {}", e);
+            segments
+        }
+    }
+}
+
 /// Speaker labelling for a file (import, retranscription). Keeps its own tracker
 /// so a live recording is never disturbed, and never guesses "You": a file has no
 /// microphone channel, so every voice is numbered unless a remembered voice marked
@@ -302,6 +334,8 @@ pub fn identify(audio_16k: &[f32], device: DeviceType) -> Option<SpeakerLabel> {
 pub struct FileSpeakers {
     engine: Arc<SpeakerEngine>,
     tracker: SpeakerTracker,
+    /// Number given at first -> name, for voices recognised only later in the file.
+    recognised: Vec<(String, String)>,
 }
 
 impl FileSpeakers {
@@ -320,7 +354,7 @@ impl FileSpeakers {
 
     /// For tests and tools that load the model themselves.
     pub fn with_engine(engine: Arc<SpeakerEngine>) -> Self {
-        Self { engine, tracker: SpeakerTracker::with_mic_guess(false) }
+        Self { engine, tracker: SpeakerTracker::with_mic_guess(false), recognised: Vec::new() }
     }
 
     /// Label one 16 kHz mono segment; `None` when it is too short or unusable.
@@ -334,7 +368,17 @@ impl FileSpeakers {
             }
         };
         let seconds = audio_16k.len() as f32 / fbank::SAMPLE_RATE as f32;
-        Some(self.tracker.assign(&embedding, DeviceType::System, seconds).label)
+        let before = self.tracker.labels();
+        let given = self.tracker.assign(&embedding, DeviceType::System, seconds);
+        if given.relabeled {
+            self.recognised.push((before[given.index as usize].clone(), given.label.clone()));
+        }
+        Some(given.label)
+    }
+
+    /// The label a line ends up with once the whole file has been heard.
+    pub fn settled(&self, label: Option<String>) -> Option<String> {
+        label.map(|l| self.recognised.iter().find(|(old, _)| *old == l).map_or(l, |(_, name)| name.clone()))
     }
 
     pub fn speaker_count(&self) -> usize {
@@ -395,6 +439,12 @@ impl SpeakerEngine {
         })
     }
 
+    /// `segment` cut where the voice changes (one part when it does not).
+    pub fn split(&self, segment: SpeechSegment) -> Vec<SpeechSegment> {
+        let ranges = voice_split::split_ranges(&segment.samples, |audio| self.embed(audio).ok().flatten());
+        voice_split::cut_segment(segment, &ranges)
+    }
+
     /// L2-normalised embedding of a 16 kHz clip, or `None` if too short.
     pub fn embed(&self, audio_16k: &[f32]) -> Result<Option<Vec<f32>>> {
         let Some(feats) = fbank::compute_fbank(audio_16k) else {
@@ -453,18 +503,24 @@ pub struct SpeakerLabel {
 
 #[derive(Debug, Clone)]
 struct Speaker {
+    /// Average voice, weighted by how long each clip is.
     centroid: Vec<f32>,
     count: u32,
+    seconds: f32,
     label: String,
     /// Remembered voice this speaker was matched to or saved as.
     profile_id: Option<String>,
 }
 
 fn remembered_voice(embedding: &[f32]) -> Option<profiles::VoiceProfile> {
+    remembered_voice_with(embedding, PROFILE_MATCH_THRESHOLD, PROFILE_MARGIN)
+}
+
+fn remembered_voice_with(embedding: &[f32], threshold: f32, margin: f32) -> Option<profiles::VoiceProfile> {
     profiles::with(|store| store.best_match(embedding))
         .flatten()
-        .filter(|(_, sim)| *sim >= PROFILE_MATCH_THRESHOLD)
-        .map(|(p, _)| p)
+        .filter(|(_, sim, runner_up)| *sim >= threshold && sim - runner_up >= margin)
+        .map(|(p, _, _)| p)
 }
 
 #[derive(Debug)]
@@ -505,43 +561,79 @@ impl SpeakerTracker {
         if self.guess_you && device == DeviceType::Microphone {
             if let Some(idx) = self.speakers.iter().position(|s| s.label == "You") {
                 let sim = cosine(embedding, &self.speakers[idx].centroid);
-                self.update_centroid(idx, embedding);
+                self.update_centroid(idx, embedding, seconds);
                 self.last_index = Some(idx);
                 return SpeakerLabel { index: idx as u32, label: "You".to_string(), confidence: sim.max(0.0), relabeled: false };
             }
             if self.speakers.len() < MAX_SPEAKERS {
                 self.has_you = true;
-                self.speakers.push(Speaker { centroid: embedding.to_vec(), count: 1, label: "You".to_string(), profile_id: None });
+                self.speakers.push(Speaker { centroid: embedding.to_vec(), count: 1, seconds, label: "You".to_string(), profile_id: None });
                 let idx = self.speakers.len() - 1;
                 self.last_index = Some(idx);
                 return SpeakerLabel { index: idx as u32, label: "You".to_string(), confidence: 1.0, relabeled: false };
             }
         }
 
-        let best = self
-            .speakers
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i, cosine(embedding, &s.centroid)))
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let certain = (seconds >= MIN_SECONDS_FOR_NEW_SPEAKER)
+            .then(|| remembered_voice_with(embedding, CERTAIN_PROFILE, CERTAIN_MARGIN))
+            .flatten();
+        self.assign_known(embedding, device, seconds, certain)
+    }
+
+    /// `certain`: the remembered person this clip clearly is, if any.
+    fn assign_known(
+        &mut self,
+        embedding: &[f32],
+        device: DeviceType,
+        seconds: f32,
+        certain: Option<profiles::VoiceProfile>,
+    ) -> SpeakerLabel {
+        let mut sims: Vec<(usize, f32)> =
+            self.speakers.iter().enumerate().map(|(i, s)| (i, cosine(embedding, &s.centroid))).collect();
+        sims.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut best = sims.first().copied();
+        let mut holds_certain = false; // `best` carries the name of `certain`
+        let runner_up = sims.get(1).map_or(-1.0, |s| s.1);
+        if let (Some(profile), Some((i, _))) = (&certain, best) {
+            let holder = self.speakers.iter().position(|s| s.profile_id.as_deref() == Some(profile.id.as_str()));
+            match holder {
+                Some(h) => {
+                    best = Some((h, cosine(embedding, &self.speakers[h].centroid)));
+                    holds_certain = true;
+                }
+                // The closest cluster is somebody else: this person speaks for the first time
+                None if self.speakers[i].profile_id.is_some() && self.speakers.len() < MAX_SPEAKERS => best = None,
+                _ => {}
+            }
+        }
 
         if let Some((i, sim)) = best {
             let room = self.speakers.len() < MAX_SPEAKERS;
             let can_open_new = room
                 && (seconds >= MIN_SECONDS_FOR_NEW_SPEAKER
                     || (seconds >= MIN_SECONDS_FOR_CLEARLY_NEW && sim < CLEARLY_NEW_THRESHOLD));
-            if sim >= SAME_SPEAKER_THRESHOLD || !can_open_new {
+            let same = if holds_certain {
+                f32::NEG_INFINITY
+            } else if seconds.min(self.speakers[i].seconds) >= LONG_SECONDS {
+                SAME_SPEAKER_THRESHOLD_LONG
+            } else {
+                SAME_SPEAKER_THRESHOLD
+            };
+            if sim >= same || !can_open_new {
                 // Short or similar enough: attach to the closest voice, unless it is
                 // plainly a different person and we have a previous speaker to fall back on.
-                let idx = if sim >= SAME_SPEAKER_THRESHOLD * 0.7 {
+                let idx = if holds_certain || sim >= SAME_SPEAKER_THRESHOLD * 0.7 {
                     i
                 } else {
                     self.last_index.unwrap_or(i)
                 };
                 // Only a confident match may move the centroid; an unsure attachment
                 // keeps the label but must not drag the voice model towards a stranger.
-                if sim >= SAME_SPEAKER_THRESHOLD {
-                    self.update_centroid(idx, embedding);
+                // A well-known voice is only refined by clips that clearly belong to it.
+                let needed = if self.speakers[idx].seconds >= LONG_SECONDS { SAME_SPEAKER_THRESHOLD_LONG } else { same };
+                let confident = sim >= needed && seconds >= MIN_SECONDS_FOR_NEW_SPEAKER && sim - runner_up >= CENTROID_MARGIN;
+                if holds_certain || confident {
+                    self.update_centroid(idx, embedding, seconds);
                 }
                 self.last_index = Some(idx);
                 let relabeled = self.recheck_remembered(idx);
@@ -573,6 +665,7 @@ impl SpeakerTracker {
         self.speakers.push(Speaker {
             centroid: embedding.to_vec(),
             count: 1,
+            seconds,
             label: label.clone(),
             profile_id,
         });
@@ -607,9 +700,9 @@ impl SpeakerTracker {
         true
     }
 
-    fn update_centroid(&mut self, idx: usize, embedding: &[f32]) {
+    fn update_centroid(&mut self, idx: usize, embedding: &[f32], seconds: f32) {
         let speaker = &mut self.speakers[idx];
-        let n = speaker.count as f32;
+        let n = speaker.seconds / seconds.max(0.1);
         for (c, e) in speaker.centroid.iter_mut().zip(embedding.iter()) {
             *c = (*c * n + e) / (n + 1.0);
         }
@@ -620,10 +713,15 @@ impl SpeakerTracker {
             }
         }
         speaker.count += 1;
+        speaker.seconds += seconds;
     }
 
     pub fn speaker_count(&self) -> usize {
         self.speakers.len()
+    }
+
+    fn labels(&self) -> Vec<String> {
+        self.speakers.iter().map(|s| s.label.clone()).collect()
     }
 }
 
@@ -689,6 +787,7 @@ mod tests {
             name: "Liran".into(),
             embedding: vec![1.0],
             samples: 1,
+            others: Vec::new(),
             is_me: true,
             created_at: String::new(),
             updated_at: String::new(),
@@ -714,6 +813,44 @@ mod tests {
         assert_eq!(l.index, 1);
         assert_eq!(t.speakers[1].centroid, before);
         assert_eq!(t.speaker_count(), 2);
+    }
+
+    #[test]
+    fn a_remembered_person_is_not_taken_by_somebody_elses_cluster() {
+        let profile = |id: &str| profiles::VoiceProfile {
+            id: id.into(),
+            name: id.into(),
+            embedding: Vec::new(),
+            samples: 1,
+            others: Vec::new(),
+            is_me: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let mut t = SpeakerTracker::with_mic_guess(false);
+        let yossi = unit(&[1.0, 0.0, 0.0]);
+        t.assign(&yossi, DeviceType::System, 5.0);
+        t.speakers[0].profile_id = Some("yossi".into());
+        // Close enough to Yossi's cluster to join it, but clearly Dana
+        let dana = unit(&[0.5, 0.86, 0.0]);
+        assert_eq!(t.assign_known(&dana, DeviceType::System, 5.0, None).index, 0);
+        let centroid = t.speakers[0].centroid.clone();
+        assert_eq!(t.assign_known(&dana, DeviceType::System, 5.0, Some(profile("dana"))).index, 1);
+        assert_eq!(t.speakers[0].centroid, centroid);
+        t.speakers[1].profile_id = Some("dana".into());
+        // From then on the clip goes to the cluster that carries the name
+        assert_eq!(t.assign_known(&yossi, DeviceType::System, 5.0, Some(profile("dana"))).index, 1);
+    }
+
+    #[test]
+    fn long_clips_of_similar_voices_are_kept_apart() {
+        let mut t = SpeakerTracker::with_mic_guess(false);
+        let (a, b) = (unit(&[1.0, 0.0]), unit(&[0.55, 0.835]));
+        assert_eq!(t.assign(&a, DeviceType::System, 10.0).index, 0);
+        assert_eq!(t.assign(&b, DeviceType::System, 4.0).index, 0, "too short to tell");
+        assert_eq!(t.assign(&b, DeviceType::System, 10.0).index, 1);
+        assert_eq!(t.assign(&a, DeviceType::System, 10.0).index, 0);
+        assert_eq!(t.assign(&b, DeviceType::System, 10.0).index, 1);
     }
 
     #[test]

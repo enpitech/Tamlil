@@ -740,3 +740,79 @@ async fn qa_noise_suppression() {
     }
     report(&format!("\n## Noise suppression ({model})\n\n{out}"));
 }
+
+/// Two people without a pause between them must end up in separate lines, and one
+/// person reading a clip must not be cut.
+#[tokio::test]
+#[ignore]
+async fn qa_split_by_voice() {
+    let clips = load_clips();
+    let model = env_path("TAMLIL_QA_SPEAKER_MODEL").expect("TAMLIL_QA_SPEAKER_MODEL not set");
+    let engine = SpeakerEngine::load(&model).expect("speaker model");
+    let ranges = |audio: &[f32]| {
+        app_lib::speaker_id::voice_split::split_ranges(audio, |a| engine.embed(a).ok().flatten())
+    };
+    let speakers = pick_two_speakers(&clips, 5);
+    assert!(speakers.len() >= 4, "need female and male clips");
+    let mut out = String::new();
+    let (mut found, mut whole) = (0, 0);
+    for pair in speakers.windows(2) {
+        // The middle of each clip, so that no silence marks the change
+        let part = |c: &Clip| c.audio[c.audio.len() / 4..c.audio.len() * 3 / 4].to_vec();
+        let (a, b) = (part(pair[0]), part(pair[1]));
+        let change = a.len();
+        let cuts: Vec<usize> = ranges(&[a, b].concat()).iter().skip(1).map(|r| r.start).collect();
+        let ok = cuts.len() == 1 && cuts[0].abs_diff(change) < SAMPLE_RATE;
+        found += ok as usize;
+        out += &format!("- change at {:.1}s, cut at {:?}\n", change as f32 / 16_000.0, cuts.iter().map(|c| *c as f32 / 16_000.0).collect::<Vec<_>>());
+    }
+    for clip in &speakers {
+        whole += (ranges(&clip.audio).len() == 1) as usize;
+    }
+    let pairs = speakers.len() - 1;
+    report(&format!("## Lines split by voice\n\n{found}/{pairs} changes found, {whole}/{} single-voice clips left whole\n{out}", speakers.len()));
+    assert!(found * 10 >= pairs * 8, "{found}/{pairs} changes found");
+    assert!(whole * 10 >= speakers.len() * 8, "{whole}/{} single-voice clips left whole", speakers.len());
+}
+
+/// Speaker labels of a real meeting, as the second pass makes them.
+/// `TAMLIL_QA_MEETING`: 16 kHz mono f32le. `TAMLIL_QA_APP_DATA`: a folder with
+/// `models/speaker/` and `speaker_profiles.json` (a copy, never the app's own).
+/// `TAMLIL_QA_NO_SPLIT=1` leaves lines whole; `TAMLIL_QA_RECORDING_MODEL` adds the text.
+#[tokio::test]
+#[ignore]
+async fn qa_meeting_speakers() {
+    let (Some(path), Some(data)) = (env_path("TAMLIL_QA_MEETING"), env_path("TAMLIL_QA_APP_DATA")) else {
+        eprintln!("skipped: TAMLIL_QA_MEETING or TAMLIL_QA_APP_DATA is not set");
+        return;
+    };
+    app_lib::speaker_id::init(&data);
+    let pcm: Vec<i16> = fs::read(path)
+        .expect("meeting")
+        .chunks_exact(4)
+        .map(|b| (f32::from_le_bytes([b[0], b[1], b[2], b[3]]).clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+        .collect();
+    let mut clips = app_lib::audio::double_pass::clips_of(&pcm).expect("clips");
+    let before = clips.len();
+    let started = Instant::now();
+    if env_path("TAMLIL_QA_NO_SPLIT").is_none() {
+        clips = app_lib::speaker_id::split_by_voice(clips);
+    }
+    let split_secs = started.elapsed().as_secs_f32();
+    let engine = match std::env::var("TAMLIL_QA_RECORDING_MODEL") {
+        Ok(model) => Some(whisper_with(&model).await),
+        Err(_) => None,
+    };
+    let mut speakers = FileSpeakers::new().expect("speaker model");
+    let mut out = String::new();
+    let labels: Vec<Option<String>> = clips.iter().map(|c| speakers.label(&c.samples)).collect();
+    for (c, label) in clips.iter().zip(labels) {
+        let label = speakers.settled(label).unwrap_or_default();
+        let text = match &engine {
+            Some(e) => e.transcribe_audio_with_confidence(c.samples.clone(), Some("he".to_string())).await.expect("transcribe").0,
+            None => String::new(),
+        };
+        out += &format!("{:.2}\t{:.2}\t{label}\t{}\n", c.start_timestamp_ms / 1000.0, c.end_timestamp_ms / 1000.0, text.trim());
+    }
+    report(&format!("{before} clips, {} lines, {} voices, splitting took {split_secs:.1}s\n{out}", clips.len(), speakers.speaker_count()));
+}

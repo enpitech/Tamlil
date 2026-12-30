@@ -548,7 +548,8 @@ fn dominant_device(live: &[LiveSegment], start: f64, end: f64) -> DeviceType {
 }
 
 /// Speech clips of 16 kHz audio with the batch settings, split to the engine's window.
-fn clips_of(samples: &[i16]) -> Result<Vec<super::vad::SpeechSegment>> {
+#[doc(hidden)] // public for tests/qa_e2e.rs
+pub fn clips_of(samples: &[i16]) -> Result<Vec<super::vad::SpeechSegment>> {
     if samples.iter().all(|s| *s == 0) {
         return Ok(Vec::new());
     }
@@ -567,7 +568,7 @@ fn clips_of(samples: &[i16]) -> Result<Vec<super::vad::SpeechSegment>> {
 /// Re-transcribe one section and swap its lines in. Returns the number of new lines.
 async fn process_section<R: Runtime>(app: &AppHandle<R>, section: Section, progress: &Progress, context: &mut ClipContext) -> Result<usize> {
     let Section { start: section_start, end: section_end, audio, live, .. } = section;
-    let clips = tokio::task::spawn_blocking(move || clips_of(&audio))
+    let clips = tokio::task::spawn_blocking(move || clips_of(&audio).map(crate::speaker_id::split_by_voice))
         .await
         .map_err(|e| anyhow!("VAD task panicked: {}", e))??;
 

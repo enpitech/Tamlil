@@ -542,6 +542,11 @@ async fn run_import<R: Runtime>(
         }
     }
 
+    // One person per line
+    let processable_segments = tokio::task::spawn_blocking(move || crate::speaker_id::split_by_voice(processable_segments))
+        .await
+        .map_err(|e| anyhow!("Splitting by voice failed: {}", e))?;
+
     let processable_count = processable_segments.len();
     info!("Processing {} segments (after splitting)", processable_count);
 
@@ -637,7 +642,7 @@ async fn run_import<R: Runtime>(
     // Create transcript segments
     let mut segments = create_transcript_segments(&all_transcripts);
     for (segment, speaker) in segments.iter_mut().zip(speaker_labels) {
-        segment.speaker = speaker;
+        segment.speaker = file_speakers.as_ref().map_or(speaker.clone(), |s| s.settled(speaker));
     }
     if let Some(speakers) = file_speakers.as_ref() {
         info!("Speaker identification found {} voice(s)", speakers.speaker_count());

@@ -22,11 +22,74 @@ pub struct VoiceProfile {
     pub embedding: Vec<f32>,
     /// How many clips contributed (weights later merges).
     pub samples: u32,
+    /// Further signatures of the same person that sound too different from `embedding`
+    /// to be averaged into it (another microphone, a phone line, or a wrong guess).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<Signature>,
     /// This is the user's own voice: labelled "You" wherever it is heard.
     #[serde(default)]
     pub is_me: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Signature {
+    pub embedding: Vec<f32>,
+    pub samples: u32,
+}
+
+/// Similarity needed to average a newly named voice into a stored signature.
+/// Averaging two different people gives a signature that matches both.
+const MERGE_THRESHOLD: f32 = 0.6;
+/// Signatures kept next to the main one; the least used is dropped first.
+const MAX_OTHERS: usize = 4;
+
+fn average_into(target: &mut Vec<f32>, target_samples: &mut u32, embedding: &[f32], samples: u32) {
+    let total = *target_samples as f32 + samples as f32;
+    for (c, e) in target.iter_mut().zip(embedding.iter()) {
+        *c = (*c * *target_samples as f32 + e * samples as f32) / total;
+    }
+    normalise(target);
+    *target_samples += samples;
+}
+
+impl VoiceProfile {
+    /// Similarity to the closest signature of this person.
+    pub fn similarity(&self, embedding: &[f32]) -> f32 {
+        self.others
+            .iter()
+            .map(|s| cosine(embedding, &s.embedding))
+            .fold(cosine(embedding, &self.embedding), f32::max)
+    }
+
+    /// Learn a voice the user gave this name: averaged into the signature it
+    /// resembles, kept apart when it resembles none.
+    fn learn(&mut self, embedding: &[f32], samples: u32) {
+        let main = cosine(embedding, &self.embedding);
+        let closest = self
+            .others
+            .iter_mut()
+            .map(|s| (cosine(embedding, &s.embedding), s))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        match closest {
+            Some((sim, s)) if sim > main && sim >= MERGE_THRESHOLD => {
+                average_into(&mut s.embedding, &mut s.samples, embedding, samples)
+            }
+            _ if main >= MERGE_THRESHOLD => average_into(&mut self.embedding, &mut self.samples, embedding, samples),
+            _ => {
+                let mut embedding = embedding.to_vec();
+                normalise(&mut embedding);
+                if self.others.len() >= MAX_OTHERS {
+                    if let Some(i) = (0..self.others.len()).min_by_key(|i| self.others[*i].samples) {
+                        self.others.remove(i);
+                    }
+                }
+                self.others.push(Signature { embedding, samples });
+            }
+        }
+        self.updated_at = now();
+    }
 }
 
 /// What the UI gets (no embedding).
@@ -114,7 +177,7 @@ impl ProfileStore {
             .map(|p| VoiceProfileSummary {
                 id: p.id.clone(),
                 name: p.name.clone(),
-                samples: p.samples,
+                samples: p.samples + p.others.iter().map(|s| s.samples).sum::<u32>(),
                 is_me: p.is_me,
                 updated_at: p.updated_at.clone(),
             })
@@ -153,13 +216,7 @@ impl ProfileStore {
     pub fn upsert_me(&mut self, embedding: &[f32], samples: u32) -> Result<VoiceProfile> {
         let samples = samples.max(1);
         if let Some(existing) = self.profiles.iter_mut().find(|p| p.is_me && p.embedding.len() == embedding.len()) {
-            let total = existing.samples as f32 + samples as f32;
-            for (c, e) in existing.embedding.iter_mut().zip(embedding.iter()) {
-                *c = (*c * existing.samples as f32 + e * samples as f32) / total;
-            }
-            normalise(&mut existing.embedding);
-            existing.samples += samples;
-            existing.updated_at = now();
+            existing.learn(embedding, samples);
             let profile = existing.clone();
             self.save()?;
             return Ok(profile);
@@ -171,6 +228,7 @@ impl ProfileStore {
             name: "Me".to_string(),
             embedding: vec,
             samples,
+            others: Vec::new(),
             is_me: true,
             created_at: now(),
             updated_at: now(),
@@ -180,13 +238,12 @@ impl ProfileStore {
         Ok(profile)
     }
 
-    /// Closest remembered voice and its similarity.
-    pub fn best_match(&self, embedding: &[f32]) -> Option<(VoiceProfile, f32)> {
-        self.profiles
-            .iter()
-            .map(|p| (p, cosine(embedding, &p.embedding)))
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(p, s)| (p.clone(), s))
+    /// Closest remembered voice, its similarity, and that of the next closest person.
+    pub fn best_match(&self, embedding: &[f32]) -> Option<(VoiceProfile, f32, f32)> {
+        let mut scored: Vec<(&VoiceProfile, f32)> = self.profiles.iter().map(|p| (p, p.similarity(embedding))).collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let runner_up = scored.get(1).map_or(-1.0, |(_, s)| *s);
+        scored.first().map(|(p, s)| ((*p).clone(), *s, runner_up))
     }
 
     /// Create or merge a profile with this name. Returns the stored profile.
@@ -201,13 +258,7 @@ impl ProfileStore {
             .iter_mut()
             .find(|p| p.name.eq_ignore_ascii_case(name) && p.embedding.len() == embedding.len())
         {
-            let total = existing.samples as f32 + samples as f32;
-            for (c, e) in existing.embedding.iter_mut().zip(embedding.iter()) {
-                *c = (*c * existing.samples as f32 + e * samples as f32) / total;
-            }
-            normalise(&mut existing.embedding);
-            existing.samples += samples;
-            existing.updated_at = now();
+            existing.learn(embedding, samples);
             existing.clone()
         } else {
             let mut vec = embedding.to_vec();
@@ -217,6 +268,7 @@ impl ProfileStore {
                 name: name.to_string(),
                 embedding: vec,
                 samples,
+                others: Vec::new(),
                 is_me: false,
                 created_at: now(),
                 updated_at: now(),
@@ -295,7 +347,7 @@ mod tests {
         assert!(store.is_empty());
 
         let a = store.upsert_named("Dana", &[1.0, 0.0, 0.0], 3).unwrap();
-        let b = store.upsert_named("dana", &[0.0, 1.0, 0.0], 3).unwrap();
+        let b = store.upsert_named("dana", &[0.6, 0.8, 0.0], 3).unwrap();
         assert_eq!(a.id, b.id, "same name merges");
         assert_eq!(b.samples, 6);
         let norm: f32 = b.embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -305,7 +357,7 @@ mod tests {
         assert_eq!(reloaded.list().len(), 1);
         assert_eq!(reloaded.list()[0].name, "Dana");
 
-        let (m, sim) = reloaded.best_match(&[0.7, 0.7, 0.0]).unwrap();
+        let (m, sim, _) = reloaded.best_match(&[0.7, 0.7, 0.0]).unwrap();
         assert_eq!(m.id, a.id);
         assert!(sim > 0.9);
 
@@ -336,6 +388,26 @@ mod tests {
         store.set_me(&dana.id, false).unwrap();
         assert!(!store.has_me());
         assert!(store.set_me("nope", true).is_err());
+    }
+
+    #[test]
+    fn a_different_voice_under_the_same_name_is_not_blended_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILES_FILE);
+        let mut store = ProfileStore::load(path.clone());
+        store.upsert_named("Dana", &[1.0, 0.0, 0.0], 10).unwrap();
+        store.upsert_named("Yossi", &[0.0, 1.0, 0.0], 10).unwrap();
+        let dana = store.upsert_named("Dana", &[0.2, 0.98, 0.0], 60).unwrap();
+        assert_eq!(dana.embedding, vec![1.0, 0.0, 0.0], "the clean signature is untouched");
+        assert_eq!(dana.others.len(), 1);
+
+        // Dana's own voice is still only Dana; the voice named twice is ambiguous
+        let store = ProfileStore::load(path);
+        let (p, sim, next) = store.best_match(&[1.0, 0.0, 0.0]).unwrap();
+        assert_eq!((p.name.as_str(), sim), ("Dana", 1.0));
+        assert!(next < 0.1);
+        let (_, sim, next) = store.best_match(&[0.1, 0.99, 0.0]).unwrap();
+        assert!(sim - next < 0.05);
     }
 
     #[test]

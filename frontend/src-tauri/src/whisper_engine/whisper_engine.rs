@@ -690,7 +690,9 @@ impl WhisperEngine {
         // Previous value was too aggressive and rejected valid quiet speech
         // 0.55 is balanced - prevents hallucinations while preserving quiet speech
         params.set_no_speech_thold(0.55);
-        params.set_max_len(200);
+        // No wrapping: the limit counts bytes, so Hebrew was cut every 100 letters, inside
+        // words and inside letters ("�"), and joined again with a space.
+        params.set_max_len(0);
         params.set_single_segment(false);
 
         // Set thread count based on hardware (if supported by whisper.cpp)
@@ -815,8 +817,7 @@ impl WhisperEngine {
         // 0.55 is balanced - prevents hallucinations while preserving quiet speech
         params.set_no_speech_thold(0.55);
 
-        // Reasonable length limits
-        params.set_max_len(200);                 // Reasonable length
+        params.set_max_len(0);                   // No wrapping: see transcribe_audio_with_options
         params.set_single_segment(false);        // Allow multiple segments for better accuracy
 
         // Note: compression_ratio_threshold would be ideal but not available in current whisper-rs
