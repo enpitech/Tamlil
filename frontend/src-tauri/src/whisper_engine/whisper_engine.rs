@@ -485,7 +485,7 @@ impl WhisperEngine {
         }
 
         // Check for obviously meaningless patterns first
-        if Self::is_meaningless_output(text) {
+        if crate::audio::invented_lines::DROP_LINES && Self::is_meaningless_output(text) {
             // Performance optimization: reduce meaningless output logging to debug level
             perf_debug!("Detected meaningless output, returning empty: '{}'", text);
             return String::new();
@@ -504,7 +504,7 @@ impl WhisperEngine {
 
         // Check for overall repetition ratio
         let final_text = cleaned_words.join(" ");
-        if Self::calculate_repetition_ratio(&final_text) > 0.7 {
+        if crate::audio::invented_lines::DROP_LINES && Self::calculate_repetition_ratio(&final_text) > 0.7 {
             // Performance optimization: reduce repetition ratio logging to debug level
             perf_debug!("High repetition ratio detected, filtering out: '{}'", final_text);
             return String::new();
@@ -1511,6 +1511,13 @@ pub fn choose_language(scores: &[(String, f32)], candidates: &[String]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_repeated_answers_are_not_dropped() {
+        assert_eq!(WhisperEngine::clean_repetitive_text("כן כן כן"), "כן");
+        assert_eq!(WhisperEngine::clean_repetitive_text("לא לא לא לא"), "לא");
+        assert_eq!(WhisperEngine::clean_repetitive_text("היי, מה נשמע?"), "היי, מה נשמע?");
+    }
 
     #[test]
     fn audio_ctx_scales_with_chunk_length() {
