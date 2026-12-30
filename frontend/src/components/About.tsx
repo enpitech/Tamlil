@@ -9,8 +9,30 @@ import { Loader2, CheckCircle2 } from 'lucide-react';
 import { toast } from 'sonner';
 
 
+const REPOSITORY = 'https://github.com/enpitech/Tamlil';
+const MEETILY = 'https://github.com/Zackriya-Solutions/meeting-minutes';
+
+const FEATURES = [
+    {
+        title: 'On your machine',
+        text: 'Recordings and transcripts are made and kept on this computer. No account, no telemetry.',
+    },
+    {
+        title: 'Hebrew first',
+        text: 'Hebrew runs on ivrit.ai models. English and 50+ other languages work too, and summaries follow the language of the meeting.',
+    },
+    {
+        title: 'Knows who is talking',
+        text: 'Speakers are told apart by voice. Name someone once and Tamlil recognises them next time.',
+    },
+    {
+        title: 'Any model',
+        text: 'Add your own speech and summary models. Cloud services such as Claude or Groq are used only if you choose them.',
+    },
+];
+
 export function About() {
-    const [currentVersion, setCurrentVersion] = useState<string>('0.4.1');
+    const [currentVersion, setCurrentVersion] = useState<string>('');
     const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
     const [isChecking, setIsChecking] = useState(false);
     const [showUpdateDialog, setShowUpdateDialog] = useState(false);
@@ -20,9 +42,9 @@ export function About() {
         getVersion().then(setCurrentVersion).catch(console.error);
     }, []);
 
-    const handleContactClick = async () => {
+    const openLink = async (url: string) => {
         try {
-            await invoke('open_external_url', { url: 'https://meetily.zackriya.com/#about' });
+            await invoke('open_external_url', { url });
         } catch (error) {
             console.error('Failed to open link:', error);
         }
@@ -59,10 +81,10 @@ export function About() {
                         className="mx-auto"
                     />
                 </div>
-                {/* <h1 className="text-xl font-bold text-gray-900">Meetily</h1> */}
-                <span className="text-sm text-gray-500"> v{currentVersion}</span>
-                <p className="text-medium text-gray-600 mt-1">
-                    Real-time notes and summaries that never leave your machine.
+                <h1 className="text-xl font-bold text-gray-900">Tamlil</h1>
+                {currentVersion && <span className="text-sm text-gray-500">v{currentVersion}</span>}
+                <p className="text-base text-gray-600 mt-1">
+                    Record, transcribe and summarize meetings on your own machine.
                 </p>
                 <div className="mt-3">
                     <Button
@@ -92,54 +114,34 @@ export function About() {
                 </div>
             </div>
 
-            {/* Features Grid - Compact */}
-            <div className="space-y-3">
-                <h2 className="text-base font-semibold text-gray-800">What makes Tamlil different</h2>
-                <div className="grid grid-cols-2 gap-2">
-                    <div className="bg-gray-50 rounded p-3 hover:bg-gray-100 transition-colors">
-                        <h3 className="font-bold text-sm text-gray-900 mb-1">Privacy-first</h3>
-                        <p className="text-xs text-gray-600 leading-relaxed">Your data & AI processing workflow can now stay within your premise. No cloud, no leaks.</p>
+            {/* Features */}
+            <div className="grid grid-cols-2 gap-2">
+                {FEATURES.map(({ title, text }) => (
+                    <div key={title} className="bg-gray-50 rounded p-3">
+                        <h2 className="font-bold text-sm text-gray-900 mb-1">{title}</h2>
+                        <p className="text-xs text-gray-600 leading-relaxed">{text}</p>
                     </div>
-                    <div className="bg-gray-50 rounded p-3 hover:bg-gray-100 transition-colors">
-                        <h3 className="font-bold text-sm text-gray-900 mb-1">Use Any Model</h3>
-                        <p className="text-xs text-gray-600 leading-relaxed">Prefer local open-source model? Great. Want to plug in an external API? Also fine. No lock-in.</p>
-                    </div>
-                    <div className="bg-gray-50 rounded p-3 hover:bg-gray-100 transition-colors">
-                        <h3 className="font-bold text-sm text-gray-900 mb-1">Cost-Smart</h3>
-                        <p className="text-xs text-gray-600 leading-relaxed">Avoid pay-per-minute bills by running models locally (or pay only for the calls you choose).</p>
-                    </div>
-                    <div className="bg-gray-50 rounded p-3 hover:bg-gray-100 transition-colors">
-                        <h3 className="font-bold text-sm text-gray-900 mb-1">Works everywhere</h3>
-                        <p className="text-xs text-gray-600 leading-relaxed">Google Meet, Zoom, Teams-online or offline.</p>
-                    </div>
-                </div>
+                ))}
             </div>
 
-            {/* Coming Soon - Compact */}
-            <div className="bg-blue-50 rounded p-3">
-                <p className="text-s text-blue-800">
-                    <span className="font-bold">Coming soon:</span> A library of on-device AI agents-automating follow-ups, action tracking, and more.
-                </p>
+            {/* Links */}
+            <div className="flex justify-center gap-2">
+                <Button variant="outline" size="sm" className="text-xs" onClick={() => openLink(`${REPOSITORY}/issues`)}>
+                    Report a problem
+                </Button>
+                <Button variant="outline" size="sm" className="text-xs" onClick={() => openLink(REPOSITORY)}>
+                    Source code
+                </Button>
             </div>
 
-            {/* CTA Section - Compact */}
-            <div className="text-center space-y-2">
-                <h3 className="text-medium font-semibold text-gray-800">Ready to push your business further?</h3>
-                <p className="text-s text-gray-600">
-                    If you're planning to build privacy-first custom AI agents or a fully tailored product for your <span className="font-bold">business</span>, we can help you build it.
-                </p>
-                <button
-                    onClick={handleContactClick}
-                    className="inline-flex items-center px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded transition-colors duration-200 shadow-sm hover:shadow-md"
-                >
-                    Chat with the Zackriya team
-                </button>
-            </div>
-
-            {/* Footer - Compact */}
+            {/* Footer */}
             <div className="pt-2 border-t border-gray-200 text-center">
-                <p className="text-xs text-gray-400">
-                    Tamlil by Enpitech, built on Meetily by Zackriya Solutions
+                <p className="text-xs text-gray-500">
+                    Tamlil by Enpitech, built on{' '}
+                    <button onClick={() => openLink(MEETILY)} className="underline hover:text-gray-700">
+                        Meetily
+                    </button>{' '}
+                    by Zackriya Solutions. Open source, MIT License.
                 </p>
             </div>
 
